@@ -868,6 +868,10 @@ fn applescript_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The bridge runs as a background child of this supervisor. The launcher has already put the
+/// supervisor in its own session, so it must not detach again: macOS `nohup` exits without
+/// running the command when its console detach fails, which is always the case for a process
+/// that is already detached.
 #[cfg(unix)]
 fn supervisor_script(dir: &Path, gui_pid: u32) -> String {
     let dir = dir.display().to_string();
@@ -886,7 +890,8 @@ if [ -f "$PIDFILE" ]; then
   old=$(cat "$PIDFILE" 2>/dev/null || true)
   if [ -n "$old" ]; then say "replacing bridge $old"; kill -TERM "$old" 2>/dev/null || true; fi
 fi
-nohup "$DIR/sing-box" run -c "$DIR/config.json" >> "$LOG" 2>&1 </dev/null &
+# The launcher already detached this supervisor, so the bridge starts as a plain child.
+"$DIR/sing-box" run -c "$DIR/config.json" >> "$LOG" 2>&1 </dev/null &
 child=$!
 echo "$child" > "$PIDFILE"
 say "bridge process $child"
@@ -1345,6 +1350,10 @@ mod tests {
         assert!(script.contains("\"[supervisor] $*\""));
         assert!(script.contains("bridge process $child"));
         assert!(script.contains("bridge stopped"));
+        // The launcher detaches the supervisor, and macOS `nohup` refuses to run a command
+        // that is already detached, so the bridge must be a plain background child.
+        assert!(script.contains("\"$DIR/sing-box\" run"));
+        assert!(!script.contains("nohup"));
     }
 
     #[test]
