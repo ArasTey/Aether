@@ -467,6 +467,13 @@ pre,
   white-space: nowrap;
 }
 
+.readout dd .rate {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
 .readout .link {
   white-space: nowrap;
 }
@@ -535,6 +542,11 @@ pre,
 
 .console-line[data-stream="error"] {
   color: var(--bad);
+}
+
+.console-line[data-stream="stats"] {
+  color: var(--ink-2);
+  opacity: 0.85;
 }
 
 .empty-state {

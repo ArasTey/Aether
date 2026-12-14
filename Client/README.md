@@ -99,7 +99,12 @@ it is, a SOCKS5 proxy; the client adds a TUN front end beside it.
 - Taking the default route needs root. On macOS the client uses
   `osascript ... with administrator privileges`, on Linux `pkexec`, on Windows
   an elevated PowerShell. The password is asked once, when the mode turns on.
-  Turning it off uses a stop file, so no second prompt appears.
+  Turning it off uses a stop file, so no second prompt appears. The macOS helper
+  moves the supervisor into its own session before the password dialog returns,
+  because the elevated shell tears its children down when it exits.
+- The password prompt is bounded: if it is not answered within three minutes the
+  request is cancelled with a clear message instead of leaving the switch
+  waiting forever.
 - The bridge is verified against the SHA-256 GitHub publishes for the release.
   Intel macOS gets the publisher's legacy build, Linux gets the static musl
   build. Windows also needs `wintun.dll` from wintun.net, checked against a
@@ -118,7 +123,7 @@ help text.
 
 | # | Section | What lives there |
 | --- | --- | --- |
-| 01 | Tunnel | Start, stop, route check, live counters, proxy address, engine log |
+| 01 | Tunnel | Start, stop, route check, live totals and rate, proxy address, engine log |
 | 02 | Connection | Listen addresses, address family, counters, exit-country policy, reconnect, firewall mark |
 | 03 | Protocol | Carrier, MASQUE transport, forced peers, gool and double-hop endpoints |
 | 04 | Scan | Scan depth and obfuscation profile |
@@ -208,12 +213,13 @@ service token does not survive a restart. The custom engine path is stored under
 
 | Symptom | Fix |
 | --- | --- |
-| Engine missing after download | Read the activity log. On macOS, Gatekeeper may have blocked the child; the Engine view shows the exact `xattr` command. |
+| Engine missing after download | The Engine view now reports download errors beside the buttons. On macOS, Gatekeeper may have blocked the child; the view shows the exact `xattr` command. |
 | "address already in use" | Change the SOCKS5 address under Connection, or stop the other listener. |
 | Connected but apps cannot browse | Use `socks5h://` (remote DNS), confirm the app speaks SOCKS5, and press **Check route**. |
 | "psiphon needs the psiphon-tunnel-core console client" | The engine was installed by an older build that copied it out of its release folder. The Engine view says so when it notices the missing `pt/`; press **Download latest** to replace it. |
 | System traffic switch is disabled | It needs a connected tunnel. Start the tunnel first. |
-| System traffic fails to start | The password prompt was probably dismissed. Turn the switch off and on again; the bridge's log tail is shown in the error. |
+| System traffic fails to start | The password prompt was refused or left unanswered for three minutes. Turn the switch off and on again; the bridge's own log lines are shown in the error. |
+| Counters read the same number | The totals are cumulative and only grow while traffic goes through the proxy. The small rate beside each total shows the current speed; an idle tunnel correctly reads `0 B/s`. |
 | No internet while system traffic is on | Stop the tunnel; the routes come off with it. If the client was killed, start it again and stop the tunnel, or reboot. |
 | Route check reports WARP off | Another proxy owns the port, or the tunnel is still starting. Wait and re-check. |
 | GitHub 403 | Anonymous API rate limit. Wait a few minutes, or set a binary you built. |

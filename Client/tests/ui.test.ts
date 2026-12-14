@@ -66,6 +66,14 @@ vi.mock("@tauri-apps/api/core", () => ({
           source: "downloaded",
           note: null,
         };
+      case "download_binary":
+        return {
+          found: true,
+          path: "/tmp/aether",
+          version: "2.5.0",
+          source: "downloaded",
+          note: null,
+        };
       case "preview_command":
         return {
           program: "/tmp/aether",
@@ -313,5 +321,52 @@ describe("the interface", () => {
     expect(document.querySelectorAll(".console-line").length).toBe(0);
     expect(empty.hidden).toBe(false);
     expect(empty.textContent).toMatch(/No activity yet/);
+  });
+
+  test("the readout shows totals and the live rate beside them", async () => {
+    await boot();
+    listeners.get("tunnel-stats")!({
+      payload: {
+        up: "2.0 KiB",
+        down: "1.0 MiB",
+        uptime: "00:00:10",
+        uptimeSecs: 10,
+        upBytes: 2048,
+        downBytes: 1048576,
+        upRate: 512,
+        downRate: 2048,
+      },
+    });
+    expect(document.getElementById("down")!.textContent).toBe("1.0 MiB");
+    expect(document.getElementById("down-rate")!.textContent).toBe("2.0 KiB/s");
+    expect(document.getElementById("up-rate")!.textContent).toBe("512 B/s");
+    expect(document.getElementById("uptime")!.textContent).toBe("00:00:10");
+  });
+
+  test("counter lines fold into one activity row", async () => {
+    await boot();
+    const log = document.getElementById("log")!;
+    const send = (line: string) =>
+      listeners.get("tunnel-log")!({
+        payload: { stream: "stderr", line, ts: Date.now() },
+      });
+    send("[=] up 70 B down 1.1 KiB uptime 00:00:01");
+    send("[=] up 80 B down 1.2 KiB uptime 00:00:02");
+    const rows = log.querySelectorAll<HTMLElement>('[data-stream="stats"]');
+    expect(rows.length).toBe(1);
+    expect(rows[0].textContent).toContain("up 80 B down 1.2 KiB");
+  });
+
+  test("engine actions report on the engine screen", async () => {
+    await boot();
+    document.querySelector<HTMLAnchorElement>('.rail-link[href="#view-engine"]')!.click();
+    document.getElementById("download")!.click();
+    await vi.waitFor(() => {
+      const note = document.getElementById("engine-note") as HTMLParagraphElement;
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toContain("Installed Aether 2.5.0");
+    });
+    expect(document.getElementById("engine-version")!.textContent).toBe("2.5.0");
+    expect(document.getElementById("engine-source")!.textContent).toBe("downloaded");
   });
 });

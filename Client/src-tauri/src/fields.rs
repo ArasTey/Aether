@@ -184,7 +184,7 @@ pub const FIELDS: &[Field] = &[
         group: "connect",
         kind: Kind::Toggle,
         label: "Traffic counters",
-        help: "The live readout needs this. It is one log line every few seconds.",
+        help: "The live readout needs this. The latest counter line updates one row in the activity log.",
         default: "1",
         flag: "--stats",
         envs: &["AETHER_STATS"],

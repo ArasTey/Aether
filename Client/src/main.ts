@@ -43,6 +43,8 @@ interface StatsEvent {
   uptimeSecs: number;
   upBytes: number;
   downBytes: number;
+  upRate: number;
+  downRate: number;
 }
 
 interface LogEvent {
@@ -134,6 +136,7 @@ let tun: TunStatus = {
   version: null,
 };
 let tunBusy = false;
+let tunTarget: boolean | null = null;
 let tunSettle: number | null = null;
 
 const SYSTEM_STOP_NOTE = "Turning system traffic off with the tunnel.";
@@ -519,8 +522,15 @@ function paintTun(): void {
   const word = el<HTMLElement>("#tun-word");
   const badge = el<HTMLElement>("#tun-state");
 
-  box.checked = tun.active;
-  word.textContent = tun.active ? "On" : "Off";
+  const wanted = tunBusy && tunTarget !== null ? tunTarget : tun.active;
+  box.checked = wanted;
+  word.textContent = tunBusy
+    ? tunTarget
+      ? "Starting"
+      : "Stopping"
+    : tun.active
+      ? "On"
+      : "Off";
   box.disabled =
     tunBusy || !tun.supported || !["starting", "connected"].includes(phase);
 
@@ -548,6 +558,7 @@ async function toggleTun(): Promise<void> {
   const box = el<HTMLInputElement>("#tun");
   const wanted = box.checked;
   tunBusy = true;
+  tunTarget = wanted;
   clearTunNote();
   paintTun();
   try {
@@ -565,6 +576,7 @@ async function toggleTun(): Promise<void> {
     await refreshTun();
   } finally {
     tunBusy = false;
+    tunTarget = null;
     paintTun();
   }
 }
@@ -622,16 +634,44 @@ function paintState(detail?: string): void {
 function applyStats(stats: StatsEvent): void {
   el<HTMLElement>("#down").textContent = stats.down;
   el<HTMLElement>("#up").textContent = stats.up;
+  el<HTMLElement>("#down-rate").textContent = `${formatBytes(stats.downRate)}/s`;
+  el<HTMLElement>("#up-rate").textContent = `${formatBytes(stats.upRate)}/s`;
   el<HTMLElement>("#uptime").textContent = stats.uptime;
-
 }
+
+// The engine reports a running total every couple of seconds. Appending each line turned the
+// activity log into a wall of identical numbers, so the latest one updates a single row.
+const STATS_LINE = /\[=\] up /;
 
 function addLog(stream: string, line: string, ts: number): void {
   const log = el<HTMLElement>("#log");
+  const stats = STATS_LINE.test(line);
+  const last = log.lastElementChild as HTMLElement | null;
+  if (stats && last?.dataset.stream === "stats") {
+    const body = last.querySelector("span");
+    if (body) body.textContent = line;
+    const time = last.querySelector("time");
+    if (time) {
+      const date = new Date(ts);
+      time.dateTime = date.toISOString();
+      time.textContent = date.toLocaleTimeString([], { hour12: false });
+    }
+    if (el<HTMLInputElement>("#follow").checked) {
+      log.scrollTop = log.scrollHeight;
+    }
+    return;
+  }
+
   const row = document.createElement("div");
   row.className = "console-line";
 
-  const tone = /\[-\]|\berror\b/i.test(line) ? "error" : /\[\+\]/.test(line) ? "system" : stream;
+  const tone = stats
+    ? "stats"
+    : /\[-\]|\berror\b/i.test(line)
+      ? "error"
+      : /\[\+\]/.test(line)
+        ? "system"
+        : stream;
   row.dataset.stream = tone;
 
   const time = document.createElement("time");
@@ -661,16 +701,28 @@ function addLog(stream: string, line: string, ts: number): void {
 }
 
 
+function engineNote(message: string, tone: "info" | "error" = "info"): void {
+  const node = el<HTMLParagraphElement>("#engine-note");
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearEngineNote(): void {
+  const node = el<HTMLParagraphElement>("#engine-note");
+  node.hidden = true;
+  node.textContent = "";
+}
+
 async function refreshEngine(): Promise<void> {
   const version = el<HTMLElement>("#engine-version");
   const source = el<HTMLElement>("#engine-source");
   const path = el<HTMLElement>("#engine-path");
-  const noteNode = el<HTMLParagraphElement>("#engine-note");
 
   version.textContent = "checking";
   source.textContent = "checking";
   path.textContent = "checking";
-  noteNode.hidden = true;
+  clearEngineNote();
 
   try {
     const info = await invoke<BinaryInfo>("binary_status", {
@@ -683,17 +735,13 @@ async function refreshEngine(): Promise<void> {
       ? `Engine ${info.version ?? ""} ready`.trim()
       : "Engine not installed";
     if (info.note) {
-      noteNode.textContent = info.note;
-      noteNode.dataset.tone = info.found ? "info" : "error";
-      noteNode.hidden = false;
+      engineNote(info.note, info.found ? "info" : "error");
     }
   } catch (error) {
     version.textContent = "unknown";
     source.textContent = "unknown";
     path.textContent = "unknown";
-    noteNode.textContent = String(error);
-    noteNode.dataset.tone = "error";
-    noteNode.hidden = false;
+    engineNote(String(error), "error");
     el<HTMLElement>("#engine-line").textContent = "Engine check failed";
   }
 }
@@ -706,12 +754,25 @@ function applyDownload(progress: DownloadProgress): void {
   const percent =
     progress.total > 0 ? Math.min(100, (progress.downloaded / progress.total) * 100) : 0;
   bar.style.width = `${percent}%`;
-  const phaseWord =
-    progress.phase === "checksum" ? "Verifying" : progress.phase === "extracting" ? "Installing" : progress.phase === "done" ? "Installed" : "Downloading";
-  text.textContent =
-    progress.phase === "done"
-      ? "The latest build is installed."
-      : `${phaseWord} ${formatBytes(progress.downloaded)} of ${formatBytes(progress.total)}`;
+  switch (progress.phase) {
+    case "resolving":
+      text.textContent = "Looking up the latest official release";
+      break;
+    case "verifying":
+      text.textContent = "Checking the download against its published checksum";
+      break;
+    case "extracting":
+      text.textContent = "Installing the engine and its transports";
+      break;
+    case "done":
+      text.textContent = "The latest build is installed.";
+      break;
+    default:
+      text.textContent =
+        progress.total > 0
+          ? `Downloading ${formatBytes(progress.downloaded)} of ${formatBytes(progress.total)}`
+          : "Downloading the engine";
+  }
 }
 
 
@@ -819,12 +880,18 @@ async function download(): Promise<void> {
   button.disabled = true;
   button.textContent = "Downloading";
   el<HTMLDivElement>("#progress").hidden = false;
+  clearEngineNote();
   try {
     const info = await invoke<BinaryInfo>("download_binary");
     toast(`Installed ${info.version ?? "the latest build"}.`);
     await refreshEngine();
+    engineNote(
+      `Installed Aether ${info.version ?? ""} from the official release.`.trim(),
+      "info",
+    );
   } catch (error) {
-    note(String(error), "error");
+    await refreshEngine();
+    engineNote(String(error), "error");
   } finally {
     button.disabled = false;
     button.textContent = "Download latest";
@@ -835,7 +902,7 @@ async function openData(): Promise<void> {
   try {
     await invoke("open_data_dir");
   } catch (error) {
-    note(String(error), "error");
+    engineNote(String(error), "error");
   }
 }
 
@@ -843,7 +910,7 @@ async function openProject(): Promise<void> {
   try {
     await invoke("open_project");
   } catch (error) {
-    note(String(error), "error");
+    engineNote(String(error), "error");
   }
 }
 
@@ -851,10 +918,10 @@ async function register(): Promise<void> {
   const select = el<HTMLSelectElement>("#register-set");
   const pick = select.value;
   if (!pick) {
-    note("Choose which identity set to register.", "error");
+    engineNote("Choose which identity set to register.", "error");
     return;
   }
-  clearNote();
+  clearEngineNote();
   const button = el<HTMLButtonElement>("#register-run");
   button.disabled = true;
   button.textContent = "Registering";
@@ -865,8 +932,9 @@ async function register(): Promise<void> {
       which: pick,
     });
     toast("Registration finished.");
+    engineNote("Registration finished.", "info");
   } catch (error) {
-    note(String(error), "error");
+    engineNote(String(error), "error");
   } finally {
     button.disabled = false;
     button.textContent = "Register";

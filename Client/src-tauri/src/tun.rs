@@ -37,6 +37,11 @@ const WINTUN_SHA: &str = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca
 const TUN_ADDRESS: &[&str] = &["172.19.0.1/30", "fdfe:dcba:9876::1/126"];
 const TUN_MTU: u32 = 9000;
 
+/// How long the system may sit on the administrator prompt before the request is dropped.
+/// It is generous on purpose; it exists so an unanswered prompt cannot hang the interface
+/// forever.
+const PERMISSION_TIMEOUT: Duration = Duration::from_secs(180);
+
 static TUN_BUSY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,6 +357,7 @@ pub async fn start(
     let app_for_task = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         launch_supervisor(&dir_for_task)?;
+        emit(&app_for_task, "Starting the bridge");
         wait_until_running(&app_for_task, &dir_for_task)
     })
     .await
@@ -872,17 +878,21 @@ DIR={dir}
 GUI={gui}
 STOP="$DIR/stop"
 PIDFILE="$DIR/sing-box.pid"
+LOG="$DIR/sing-box.log"
+say() {{ echo "[supervisor] $*" >> "$LOG"; }}
+say "started as uid $(id -u), following client $GUI"
 rm -f "$STOP"
 if [ -f "$PIDFILE" ]; then
   old=$(cat "$PIDFILE" 2>/dev/null || true)
-  if [ -n "$old" ]; then kill -TERM "$old" 2>/dev/null || true; fi
+  if [ -n "$old" ]; then say "replacing bridge $old"; kill -TERM "$old" 2>/dev/null || true; fi
 fi
-nohup "$DIR/sing-box" run -c "$DIR/config.json" >> "$DIR/sing-box.log" 2>&1 &
+nohup "$DIR/sing-box" run -c "$DIR/config.json" >> "$LOG" 2>&1 </dev/null &
 child=$!
 echo "$child" > "$PIDFILE"
+say "bridge process $child"
 while kill -0 "$child" 2>/dev/null; do
-  if [ -f "$STOP" ]; then break; fi
-  kill -0 "$GUI" 2>/dev/null || break
+  if [ -f "$STOP" ]; then say "stop requested"; break; fi
+  kill -0 "$GUI" 2>/dev/null || {{ say "client $GUI is gone"; break; }}
   sleep 1
 done
 kill -TERM "$child" 2>/dev/null || true
@@ -894,11 +904,78 @@ done
 kill -KILL "$child" 2>/dev/null || true
 wait "$child" 2>/dev/null || true
 rm -f "$PIDFILE"
+say "bridge stopped"
 "#,
         dir = shell_quote(&dir),
         gui = gui_pid
     )
 }
+
+/// The elevated shell that `do shell script` starts is cleaned up with all of its children
+/// when it exits. `nohup` only ignores SIGHUP, so the supervisor has to move to a new
+/// session first. Perl is always present on macOS and `setsid()` is the reliable way there.
+#[cfg(target_os = "macos")]
+fn macos_launcher_script(dir: &Path) -> String {
+    let dir = dir.display().to_string();
+    format!(
+        r#"#!/bin/sh
+# Runs as administrator. Hands the supervisor to its own session, then waits only until the
+# bridge reports a process id. The admin shell may then exit without taking it down.
+DIR={dir}
+PIDFILE="$DIR/sing-box.pid"
+rm -f "$PIDFILE"
+/usr/bin/perl -MPOSIX -e '
+  POSIX::setsid() or exit 1;
+  open(STDIN, "<", "/dev/null") or exit 1;
+  open(STDOUT, ">", "/dev/null") or exit 1;
+  open(STDERR, ">", "/dev/null") or exit 1;
+  chdir "/" or exit 1;
+  exec @ARGV or exit 1;
+' /bin/sh "$DIR/supervisor.sh" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -f "$PIDFILE" ] && [ "$i" -lt 80 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ ! -f "$PIDFILE" ]; then
+  echo "[launcher] the supervisor did not report a bridge" >> "$DIR/sing-box.log"
+fi
+exit 0
+"#,
+        dir = shell_quote(&dir)
+    )
+}
+
+/// Linux launches under polkit, where `setsid` (util-linux) detaches the supervisor from the
+/// caller. The fallback keeps the old nohup behaviour on systems without it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_launcher_script(dir: &Path) -> String {
+    let dir = dir.display().to_string();
+    format!(
+        r#"#!/bin/sh
+# Runs as root through pkexec. Detach the supervisor before this shell exits.
+DIR={dir}
+PIDFILE="$DIR/sing-box.pid"
+rm -f "$PIDFILE"
+if command -v setsid >/dev/null 2>&1; then
+  setsid /bin/sh "$DIR/supervisor.sh" </dev/null >/dev/null 2>&1 &
+else
+  nohup /bin/sh "$DIR/supervisor.sh" </dev/null >/dev/null 2>&1 &
+fi
+i=0
+while [ ! -f "$PIDFILE" ] && [ "$i" -lt 80 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ ! -f "$PIDFILE" ]; then
+  echo "[launcher] the supervisor did not report a bridge" >> "$DIR/sing-box.log"
+fi
+exit 0
+"#,
+        dir = shell_quote(&dir)
+    )
+}
+
 
 #[cfg(windows)]
 fn supervisor_script(dir: &Path, gui_pid: u32) -> String {
@@ -940,55 +1017,100 @@ fn launch_supervisor(dir: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let command = format!(
-            "nohup sh {} >/dev/null 2>&1 &",
-            shell_quote(&script_path.display().to_string())
-        );
+        // The launcher detaches the supervisor into its own session, then returns. Asking it
+        // to run `nohup … &` directly is not enough: the admin shell kills its children.
+        let launcher = dir.join("launch.sh");
+        fs::write(&launcher, macos_launcher_script(dir))
+            .map_err(|error| format!("Could not write {}: {error}", launcher.display()))?;
+        make_executable(&launcher)?;
+        let command = format!("/bin/sh {}", shell_quote(&launcher.display().to_string()));
         let script = format!(
             "do shell script {} with administrator privileges",
             applescript_string(&command)
         );
-        let output = Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("Could not ask for administrator rights: {error}"))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(elevation_error(&message));
+        return run_privileged("osascript", &["-e", script.as_str()]);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let command = format!(
-            "nohup sh {} >/dev/null 2>&1 &",
-            shell_quote(&script_path.display().to_string())
-        );
-        let output = Command::new("pkexec")
-            .args(["sh", "-c", &command])
-            .stdin(Stdio::null())
-            .output()
+        let launcher = dir.join("launch.sh");
+        fs::write(&launcher, linux_launcher_script(dir))
+            .map_err(|error| format!("Could not write {}: {error}", launcher.display()))?;
+        make_executable(&launcher)?;
+        let launcher_arg = launcher.display().to_string();
+        return run_privileged("pkexec", &["/bin/sh", launcher_arg.as_str()])
             .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
+                if error.contains("not available") {
                     "System-wide routing needs pkexec, which this system does not have. Install \
                      polkit, or keep using the proxy."
                         .to_string()
                 } else {
-                    format!("Could not ask for administrator rights: {error}")
+                    error
                 }
-            })?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(elevation_error(&message));
+            });
     }
     #[allow(unreachable_code)]
     {
         Err("System-wide routing is not available on this platform.".into())
     }
+}
+
+/// Run a command that may show an administrator prompt. It waits for an answer, but never
+/// forever: an unanswered dialog is turned into a clear error and the prompt is dismissed.
+#[cfg_attr(windows, allow(dead_code))]
+fn run_privileged(program: &str, args: &[&str]) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("{program} is not available: {error}")
+            } else {
+                format!("Could not ask for administrator rights: {error}")
+            }
+        })?;
+
+    let stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        text
+    });
+
+    let deadline = Instant::now() + PERMISSION_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!(
+                    "The administrator prompt was not answered within {} seconds, so nothing \
+                     changed. Turn system traffic on again when you are ready.",
+                    PERMISSION_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(error) => {
+                let _ = reader.join();
+                return Err(format!("Could not wait for administrator rights: {error}"));
+            }
+        }
+    };
+
+    let message = reader.join().unwrap_or_default();
+    if status.success() {
+        return Ok(());
+    }
+    Err(elevation_error(message.trim()))
 }
 
 #[cfg(windows)]
@@ -1006,21 +1128,10 @@ fn launch_supervisor(dir: &Path) -> Result<(), String> {
         "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList {}",
         powershell_quote(&inner)
     );
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("Could not ask for administrator rights: {error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if message.is_empty() {
-        return Err("Administrator rights were refused, so the system was left untouched.".into());
-    }
-    Err(format!(
-        "Administrator rights were refused, so the system was left untouched.\n{message}"
-    ))
+    run_privileged(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &command],
+    )
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -1153,6 +1264,87 @@ mod tests {
             assert!(script.contains("client''s tun"));
             assert!(script.contains("Get-Process -Id $gui"));
         }
+    }
+
+    /// The elevated shell is torn down with its children, so macOS has to hand the
+    /// supervisor to a new session before asking for the password to be granted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_launcher_detaches_and_reports_the_bridge() {
+        let dir = Path::new("/Users/me/Application Support/aether client's tun");
+        let script = macos_launcher_script(dir);
+        assert!(script.contains("/usr/bin/perl"));
+        assert!(script.contains("POSIX::setsid()"));
+        assert!(script.contains("sing-box.pid"));
+        assert!(script.contains("client'\\''s tun"));
+        assert!(script.contains("supervisor.sh"));
+    }
+
+    /// Runs the launch and supervisor scripts for real (as this user, not as root). The
+    /// bridge is a `sleep`, so this pins down the detach, the pid handover and the stop.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_launcher_leaves_a_working_supervisor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("aether-launch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tun");
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("sing-box");
+        fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("config.json"), "{}").unwrap();
+
+        let supervisor = dir.join("supervisor.sh");
+        fs::write(&supervisor, supervisor_script(&dir, std::process::id())).unwrap();
+        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = dir.join("launch.sh");
+        fs::write(&launcher, macos_launcher_script(&dir)).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new("sh").arg(&launcher).status().unwrap();
+        assert!(status.success(), "the launcher failed");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while running_pid(&dir).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            running_pid(&dir).is_some(),
+            "the launcher did not leave a supervisor behind"
+        );
+
+        fs::write(dir.join("stop"), "stop").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while running_pid(&dir).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            running_pid(&dir).is_none(),
+            "the supervisor ignored the stop file"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_linux_launcher_uses_setsid_when_it_exists() {
+        let script = linux_launcher_script(Path::new("/tmp/tun"));
+        assert!(script.contains("command -v setsid"));
+        assert!(script.contains("nohup"));
+        assert!(script.contains("sing-box.pid"));
+    }
+
+    /// Lifecycle lines go into the same log the interface reads, so a bridge that never
+    /// starts explains itself instead of leaving an empty file.
+    #[cfg(unix)]
+    #[test]
+    fn the_supervisor_reports_what_it_is_doing() {
+        let script = supervisor_script(Path::new("/tmp/tun"), 7);
+        assert!(script.contains("\"[supervisor] $*\""));
+        assert!(script.contains("bridge process $child"));
+        assert!(script.contains("bridge stopped"));
     }
 
     #[test]

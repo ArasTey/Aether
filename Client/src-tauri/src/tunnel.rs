@@ -25,6 +25,13 @@ pub struct Runner {
     last_down: String,
     up_bytes: u64,
     down_bytes: u64,
+    /// When the last counter line arrived, and its totals, so the readout shows a real
+    /// bytes-per-second figure over the engine's own reporting interval.
+    sampled_at: Instant,
+    sampled_up: u64,
+    sampled_down: u64,
+    up_rate: u64,
+    down_rate: u64,
 }
 
 pub struct AppState {
@@ -70,6 +77,10 @@ struct StatsEvent {
     uptime_secs: u64,
     up_bytes: u64,
     down_bytes: u64,
+    /// Bytes per second since the previous sample, so an idle tunnel visibly reads zero
+    /// instead of repeating the same running total.
+    up_rate: u64,
+    down_rate: u64,
 }
 
 pub fn start(
@@ -156,6 +167,11 @@ pub fn start(
             last_down: String::new(),
             up_bytes: 0,
             down_bytes: 0,
+            sampled_at: Instant::now(),
+            sampled_up: 0,
+            sampled_down: 0,
+            up_rate: 0,
+            down_rate: 0,
         });
     }
 
@@ -269,33 +285,32 @@ fn spawn_reader<R: Read + Send + 'static>(app: AppHandle, reader: R, stream: &'s
 }
 
 fn inspect_line(app: &AppHandle, line: &str) {
-    if let Some((up, down, uptime)) = parse_stats(line) {
+    if let Some((up, down, _)) = parse_stats(line) {
         let up_bytes = parse_bytes(up);
         let down_bytes = parse_bytes(down);
-        {
-            let state = app.state::<AppState>();
-            let mut guard = match state.runner.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-            if let Some(runner) = guard.as_mut() {
-                runner.last_up = up.to_string();
-                runner.last_down = down.to_string();
-                runner.up_bytes = up_bytes;
-                runner.down_bytes = down_bytes;
+        let state = app.state::<AppState>();
+        let Ok(mut guard) = state.runner.lock() else {
+            return;
+        };
+        if let Some(runner) = guard.as_mut() {
+            let elapsed = runner.sampled_at.elapsed().as_secs_f64();
+            // The engine reports every couple of seconds by default. Sampling the delta
+            // over that interval, instead of the interface's faster tick, keeps the rate
+            // honest and stops it flickering between a spike and zero.
+            if elapsed >= 0.5 {
+                runner.up_rate = transfer_rate(up_bytes, runner.sampled_up, elapsed);
+                runner.down_rate = transfer_rate(down_bytes, runner.sampled_down, elapsed);
+                runner.sampled_at = Instant::now();
+                runner.sampled_up = up_bytes;
+                runner.sampled_down = down_bytes;
             }
+            runner.last_up = up.to_string();
+            runner.last_down = down.to_string();
+            runner.up_bytes = up_bytes;
+            runner.down_bytes = down_bytes;
         }
-        let _ = app.emit(
-            "tunnel-stats",
-            StatsEvent {
-                up: up.to_string(),
-                down: down.to_string(),
-                uptime: uptime.to_string(),
-                uptime_secs: uptime_secs(uptime),
-                up_bytes,
-                down_bytes,
-            },
-        );
+        // The one-second monitor publishes the readout (with rates). The line itself is
+        // still forwarded to the activity log, where the interface folds it into one row.
     }
 
     if line.contains("socks5 server listening on") && !line.contains("http proxy") {
@@ -320,6 +335,8 @@ struct Snapshot {
     down: String,
     up_bytes: u64,
     down_bytes: u64,
+    up_rate: u64,
+    down_rate: u64,
     connected: bool,
     stopping: bool,
 }
@@ -360,6 +377,8 @@ fn poll(app: &AppHandle) -> Poll {
                 down: runner.last_down.clone(),
                 up_bytes: runner.up_bytes,
                 down_bytes: runner.down_bytes,
+                up_rate: runner.up_rate,
+                down_rate: runner.down_rate,
                 connected: runner.connected,
                 stopping: runner.stop_requested,
             })
@@ -371,6 +390,8 @@ fn poll(app: &AppHandle) -> Poll {
             down: runner.last_down.clone(),
             up_bytes: runner.up_bytes,
             down_bytes: runner.down_bytes,
+            up_rate: runner.up_rate,
+            down_rate: runner.down_rate,
             connected: runner.connected,
             stopping: runner.stop_requested,
         }),
@@ -446,6 +467,8 @@ fn spawn_monitor(app: AppHandle) {
                                 uptime_secs: snapshot.uptime.as_secs(),
                                 up_bytes: snapshot.up_bytes,
                                 down_bytes: snapshot.down_bytes,
+                                up_rate: snapshot.up_rate,
+                                down_rate: snapshot.down_rate,
                             },
                         );
                     }
@@ -528,22 +551,6 @@ fn parse_bytes(value: &str) -> u64 {
     (number * factor) as u64
 }
 
-fn uptime_secs(value: &str) -> u64 {
-    let mut total = 0u64;
-    for part in value.split_whitespace() {
-        if let Some(days) = part.strip_suffix('d') {
-            total += days.parse::<u64>().unwrap_or(0) * 86_400;
-        } else {
-            for piece in part.split(':') {
-                total = total
-                    .saturating_mul(60)
-                    .saturating_add(piece.parse::<u64>().unwrap_or(0));
-            }
-        }
-    }
-    total
-}
-
 fn format_uptime(seconds: u64) -> String {
     let (days, hours, minutes, secs) = (
         seconds / 86_400,
@@ -556,6 +563,15 @@ fn format_uptime(seconds: u64) -> String {
     } else {
         format!("{hours:02}:{minutes:02}:{secs:02}")
     }
+}
+
+/// Bytes per second between two counter readings. Counters restart with a new engine, so a
+/// smaller reading is treated as a fresh window rather than a huge negative rate.
+fn transfer_rate(bytes: u64, previous: u64, elapsed: f64) -> u64 {
+    if elapsed <= 0.0 || bytes < previous {
+        return 0;
+    }
+    ((bytes - previous) as f64 / elapsed) as u64
 }
 
 fn is_proxy_env(key: &str) -> bool {
@@ -603,4 +619,35 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_line_is_split_into_totals() {
+        let line = "[=] up 70 B down 1.1 KiB uptime 00:01:02";
+        assert_eq!(
+            parse_stats(line),
+            Some(("70 B", "1.1 KiB", "00:01:02"))
+        );
+        assert_eq!(parse_bytes("1.1 KiB"), 1126);
+    }
+
+    #[test]
+    fn rates_follow_the_counter_delta() {
+        assert_eq!(transfer_rate(2_000, 1_000, 2.0), 500);
+        assert_eq!(transfer_rate(1_000, 1_000, 1.0), 0);
+        // A restarted engine resets its counters; that is zero, not a negative rate.
+        assert_eq!(transfer_rate(10, 5_000, 1.0), 0);
+        assert_eq!(transfer_rate(10, 0, 0.0), 0);
+    }
+
+    #[test]
+    fn uptime_is_readable_by_people() {
+        assert_eq!(format_uptime(0), "00:00:00");
+        assert_eq!(format_uptime(3_661), "01:01:01");
+        assert_eq!(format_uptime(90_061), "1d 01:01:01");
+    }
 }
