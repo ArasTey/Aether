@@ -87,7 +87,7 @@ jobs:
         with:
           projectPath: Client
           tagName: ${{ startsWith(github.ref, 'refs/tags/client-v') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/client-v') && format('Aether Client {0}', github.ref_name) || '' }}
+          releaseName: ${{ startsWith(github.ref, 'refs/tags/client-v') && format('Aether Client {0}', replace(github.ref_name, 'client-', '')) || '' }}
           releaseBody: |
             A desktop front end for the Aether engine.
 
