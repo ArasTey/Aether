@@ -459,19 +459,55 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Aether - Client window")
-        .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
-                tun::stop_quiet(app);
-                tunnel::shutdown(app);
+        .run(|app, event| {
+            match event {
+                // A foreground service keeps this process alive after the activity is gone,
+                // so the tunnel outlives the window. Keep the process too; the next launch
+                // arrives as `ActivityRequested` and gets a fresh window.
+                #[cfg(target_os = "android")]
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    if android::is_running() {
+                        api.prevent_exit();
+                    } else {
+                        tunnel::shutdown(app);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                tauri::RunEvent::ActivityRequested { activity_id, .. } => {
+                    open_window(app, activity_id);
+                }
+                #[cfg(not(target_os = "android"))]
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    tun::stop_quiet(app);
+                    tunnel::shutdown(app);
+                }
+                #[cfg(not(target_os = "android"))]
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::CloseRequested { .. },
+                    ..
+                } => {
+                    tun::stop_quiet(app);
+                    tunnel::shutdown(app);
+                    app.exit(0);
+                }
+                _ => {}
             }
-            tauri::RunEvent::WindowEvent {
-                event: tauri::WindowEvent::CloseRequested { .. },
-                ..
-            } => {
-                tun::stop_quiet(app);
-                tunnel::shutdown(app);
-                app.exit(0);
-            }
-            _ => {}
         });
+}
+
+/// Attaches the interface to an activity the system created while this process stayed alive
+/// for a running tunnel. Without a window the activity would stay blank.
+#[cfg(target_os = "android")]
+fn open_window(app: &AppHandle, activity_id: i32) {
+    let next = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Aether - Client")
+    .activity_id(activity_id)
+    .build();
+    if let Err(error) = next {
+        log::error!("[window] the new activity could not be attached: {error}");
+    }
 }
