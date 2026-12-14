@@ -388,6 +388,7 @@ fn spawn_monitor(app: AppHandle) {
             match poll(&app) {
                 Poll::Gone => break,
                 Poll::Exited { requested, code } => {
+                    crate::tun::stop_quiet(&app);
                     if requested {
                         set_status(&app, "stopped", "Disconnected. Nothing is proxied.");
                     } else if code == Some(0) {

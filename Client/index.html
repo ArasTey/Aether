@@ -72,6 +72,29 @@
             </div>
           </dl>
 
+          <section class="block" aria-labelledby="h-tun">
+            <div class="block-head">
+              <h3 id="h-tun">System traffic</h3>
+              <code class="field-flag" id="tun-state">checking</code>
+            </div>
+            <div class="field field-toggle">
+              <div class="field-top">
+                <label class="field-label" for="tun">Send every app through the tunnel</label>
+              </div>
+              <div class="field-control">
+                <input type="checkbox" id="tun" disabled />
+                <label class="switch-word" id="tun-word" for="tun">Off</label>
+              </div>
+              <p class="field-help">
+                Adds a virtual interface and the default route, so apps you never
+                configured follow it too. This needs the tunnel running; the first use
+                downloads a bridge of about 30 MB, then the system asks for administrator
+                rights. It switches off when the tunnel stops.
+              </p>
+            </div>
+            <p class="inline-note" id="tun-note" role="status" hidden></p>
+          </section>
+
           <section class="console-block" aria-labelledby="h-log">
             <div class="console-head">
               <h3 id="h-log">Activity</h3>

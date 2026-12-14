@@ -18,6 +18,7 @@ const schema: { groups: { id: string; title: string }[]; fields: Field[] } = JSO
 );
 
 const invoked: { command: string; args: unknown }[] = [];
+const listeners = new Map<string, (event: { payload: unknown }) => void>();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -27,6 +28,30 @@ vi.mock("@tauri-apps/api/core", () => ({
         return schema;
       case "tunnel_status":
         return { phase: "stopped", detail: "Nothing is proxied yet.", since: 0 };
+      case "tun_status":
+        return {
+          supported: true,
+          installed: false,
+          active: false,
+          detail: "Off. Turning this on installs the bridge once, then asks for your password.",
+          version: null,
+        };
+      case "start_system_route":
+        return {
+          supported: true,
+          installed: true,
+          active: true,
+          detail: "Every app uses the tunnel.",
+          version: "sing-box version 1.14.9",
+        };
+      case "stop_system_route":
+        return {
+          supported: true,
+          installed: true,
+          active: false,
+          detail: "Off.",
+          version: "sing-box version 1.14.9",
+        };
       case "binary_status":
         return {
           found: true,
@@ -49,7 +74,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return () => {};
+  }),
 }));
 
 function loadDocument(): void {
@@ -71,6 +99,7 @@ async function boot(): Promise<void> {
 describe("the interface", () => {
   beforeEach(() => {
     invoked.length = 0;
+    listeners.clear();
     localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.body.innerHTML = "";
@@ -195,6 +224,45 @@ describe("the interface", () => {
     input.value = "127.0.0.1:1900";
     input.dispatchEvent(new Event("input"));
     expect(document.getElementById("proxy")!.textContent).toBe("127.0.0.1:1900");
+  });
+
+  test("system routing reports the bridge and waits for a live tunnel", async () => {
+    await boot();
+    const box = document.getElementById("tun") as HTMLInputElement;
+    expect(invoked.some((call) => call.command === "tun_status")).toBe(true);
+    expect(document.getElementById("tun-state")!.textContent).toBe("bridge not installed");
+    expect(box.disabled).toBe(true);
+    expect(document.getElementById("tun-word")!.textContent).toBe("Off");
+
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    expect(box.disabled).toBe(false);
+  });
+
+  test("the system switch asks the backend with the same settings", async () => {
+    await boot();
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    const box = document.getElementById("tun") as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "start_system_route")).toBe(true);
+    });
+    const call = invoked.find((entry) => entry.command === "start_system_route")!;
+    const args = call.args as {
+      settings: Record<string, string>;
+      binaryPath: string | null;
+    };
+    expect(args.settings.bind).toBe("127.0.0.1:1819");
+    expect(args.binaryPath).toBeNull();
+    await vi.waitFor(() => {
+      expect(box.checked).toBe(true);
+      expect(document.getElementById("tun-word")!.textContent).toBe("On");
+    });
   });
 
   test("the empty log notice returns after clearing", async () => {

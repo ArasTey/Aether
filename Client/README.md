@@ -13,9 +13,12 @@ at.
 ## What it does
 
 - Downloads the latest official release once, verifies the SHA-256 GitHub
-  publishes, and installs it inside the app's data folder.
+  publishes, and installs the whole release folder, including the `pt/`
+  transports that Psiphon and Lyrebird use.
 - Starts a local SOCKS5 proxy and proves it works by sending a real request
   through it.
+- Can route the whole system through that proxy with a TUN interface, for apps
+  that do not know what a SOCKS5 proxy is.
 - Exposes **every option the engine accepts**, including the ones that only
   exist as environment variables.
 - Shows the engine's own log lines, live counters, and a state you can read from
@@ -69,12 +72,44 @@ configured.
 4. When the header says **Connected**, the proxy is live. Press **Check route**
    to send a real request through it; the reply reports WARP, the exit country,
    and the Cloudflare colo.
+5. To put every app on the machine through the tunnel, switch on **Send every
+   app through the tunnel** under **System traffic**. The first use downloads a
+   bridge, then the system asks for administrator rights.
 
 Point applications at the address shown under **Proxy**:
 
 ```bash
 curl -x socks5h://127.0.0.1:1819 https://www.cloudflare.com/cdn-cgi/trace
 ```
+
+## System-wide routing
+
+A provisional mode for "I want the whole machine on the VPN". Aether stays what
+it is, a SOCKS5 proxy; the client adds a TUN front end beside it.
+
+- A pinned **sing-box** release opens a virtual interface, takes the default
+  route, and hands every connection to `127.0.0.1:<bind port>`.
+- The switch only works while the tunnel is connected, and it turns itself off
+  when the tunnel stops, when the window closes, or when the client process
+  disappears.
+- The engine's own process is routed directly, so its path to the network cannot
+  loop back into the interface it feeds. Local networks stay direct too.
+- DNS is resolved through the tunnel (DNS over HTTPS via the proxy), not by the
+  local resolver.
+- Taking the default route needs root. On macOS the client uses
+  `osascript ... with administrator privileges`, on Linux `pkexec`, on Windows
+  an elevated PowerShell. The password is asked once, when the mode turns on.
+  Turning it off uses a stop file, so no second prompt appears.
+- The bridge is verified against the SHA-256 GitHub publishes for the release.
+  Intel macOS gets the publisher's legacy build, Linux gets the static musl
+  build. Windows also needs `wintun.dll` from wintun.net, checked against a
+  pinned hash.
+- Data goes through `sing-box` and `wintun`; both are GPL-3.0 software and are
+  downloaded at runtime, not redistributed in the bundle.
+
+This is the one feature that changes the machine outside the app data folder.
+If something goes wrong while it is on, stop it from the Tunnel view; if the
+window is gone, the supervisor notices and restores the routes itself.
 
 ## The sections
 
@@ -133,8 +168,13 @@ extra is `RUST_LOG`), 139 flags resolved, none missing.
   `aether` on `PATH` → a development build next to this repository.
 - **Download:** GitHub Releases API → select the asset for the OS and CPU →
   stream with progress events → verify the SHA-256 recorded by GitHub, or the
-  published `.sha256` asset → extract with the system `tar` → copy into
-  `<app data>/bin/aether` → mark executable → clear the macOS quarantine flag.
+  published `.sha256` asset → extract with the system `tar` → install the whole
+  release folder into `<app data>/bin` (the engine, `pt/`, and `LICENCES/`) →
+  mark the binaries executable → clear the macOS quarantine flag. The `pt/`
+  folder has to travel with the engine: Aether looks for
+  `psiphon-tunnel-core` beside itself and under `pt/`, and a binary copied out on
+  its own breaks `--handshake-via` with "psiphon needs the psiphon-tunnel-core
+  console client".
 - **Process control:** `stdin` closed, its own process group on Unix, working
   directory inside the app data folder so identities persist. Inherited
   `AETHER_*`, `RUST_LOG`, and proxy variables are removed first; Aether - Client is the
@@ -171,6 +211,10 @@ service token does not survive a restart. The custom engine path is stored under
 | Engine missing after download | Read the activity log. On macOS, Gatekeeper may have blocked the child; the Engine view shows the exact `xattr` command. |
 | "address already in use" | Change the SOCKS5 address under Connection, or stop the other listener. |
 | Connected but apps cannot browse | Use `socks5h://` (remote DNS), confirm the app speaks SOCKS5, and press **Check route**. |
+| "psiphon needs the psiphon-tunnel-core console client" | The engine was copied out of its release folder. Press **Download latest** again; the client now installs `pt/` beside the engine. |
+| System traffic switch is disabled | It needs a connected tunnel. Start the tunnel first. |
+| System traffic fails to start | The password prompt was probably dismissed. Turn the switch off and on again; the bridge's log tail is shown in the error. |
+| No internet while system traffic is on | Stop the tunnel; the routes come off with it. If the client was killed, start it again and stop the tunnel, or reboot. |
 | Route check reports WARP off | Another proxy owns the port, or the tunnel is still starting. Wait and re-check. |
 | GitHub 403 | Anonymous API rate limit. Wait a few minutes, or set a binary you built. |
 | No build for this platform | Build Aether from source and set the path under Engine → Custom engine path. |
@@ -186,6 +230,7 @@ Client/
   src-tauri/src/fields.rs       the option registry and the environment builder
   src-tauri/src/binary.rs       resolve/download/verify/install the engine
   src-tauri/src/tunnel.rs       child supervision, logs, counters, readiness
+  src-tauri/src/tun.rs          system-wide routing: bridge, config, supervisor
   src-tauri/src/lib.rs          Tauri commands and lifecycle
   scripts/check-parity.mjs      registry vs. upstream cli.rs
   scripts/check-contrast.mjs    token contrast, both themes
@@ -222,6 +267,10 @@ watching for page errors.
 
 The client is licensed under the **GNU Affero General Public License v3.0**, the
 same license as Aether. See `LICENSE`.
+
+The TUN bridge is `sing-box` (SagerNet), GPL-3.0-or-later, and on Windows the
+`wintun` driver from WireGuard. Both are downloaded from their publishers at
+runtime and are not part of this bundle or its license.
 
 The Aether name and logo are covered by [TRADEMARK.md](../TRADEMARK.md). The icon
 in `src-tauri/icons/` and the header mark are cropped from the project's own

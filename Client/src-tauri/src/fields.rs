@@ -1583,7 +1583,7 @@ pub fn env_vars(settings: &Settings) -> Result<Vec<(String, String)>, String> {
                     ));
                 }
                 match field.map.iter().find(|(from, _)| *from == pick) {
-                    Some((_, to)) if to.is_empty() => continue,
+                    Some((_, "")) => continue,
                     Some((_, to)) => (*to).to_string(),
                     None => pick.to_string(),
                 }

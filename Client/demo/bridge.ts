@@ -17,6 +17,7 @@ const log: string[] = [
 ];
 
 let phase = "stopped";
+let tunOn = false;
 // Tauri hands a listener an event envelope, not a bare payload. The stand-in must do the same.
 type Handler = (event: { payload: unknown }) => void;
 
@@ -93,6 +94,34 @@ export async function invoke(command: string, args: Args = {}): Promise<unknown>
       phase = "stopped";
       emit(onState, { phase, detail: "Nothing is proxied yet.", since: Date.now() });
       return undefined;
+    case "tun_status":
+      return {
+        supported: true,
+        installed: true,
+        active: tunOn,
+        detail: tunOn
+          ? "Every app uses the tunnel. Local networks stay direct."
+          : "Off. Apps use the tunnel only when you point them at the proxy.",
+        version: "sing-box version 1.14.9",
+      };
+    case "start_system_route":
+      tunOn = true;
+      return {
+        supported: true,
+        installed: true,
+        active: true,
+        detail: "Every app uses the tunnel. Local networks stay direct.",
+        version: "sing-box version 1.14.9",
+      };
+    case "stop_system_route":
+      tunOn = false;
+      return {
+        supported: true,
+        installed: true,
+        active: false,
+        detail: "Off. Apps use the tunnel only when you point them at the proxy.",
+        version: "sing-box version 1.14.9",
+      };
     case "test_proxy":
       return {
         ok: true,

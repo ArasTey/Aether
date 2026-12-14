@@ -1,0 +1,1173 @@
+//! System-wide routing.
+//!
+//! Aether is a SOCKS5 proxy, so by itself it only carries the apps that were told to use it.
+//! This module adds a TUN front end: sing-box opens a virtual interface, takes the default
+//! route, and hands every connection to the Aether proxy. Aether keeps working as it always
+//! did; nothing in the engine is changed.
+//!
+//! Taking the default route needs administrator rights, so the bridge runs under a small
+//! supervisor that is launched once with elevation. The supervisor follows two signals that
+//! need no second password: a stop file next to it, and the life of the client process.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::AsyncWriteExt;
+
+use crate::binary;
+use crate::fields;
+
+/// Pinned: the configuration below is written for this release, and the interface and DNS
+/// options keep changing between minor versions. Updating the pin means re-checking it.
+const SING_BOX_TAG: &str = "v1.14.9";
+const SING_BOX_RELEASE_API: &str =
+    "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.9";
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINTUN_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINTUN_SHA: &str = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+
+const TUN_ADDRESS: &[&str] = &["172.19.0.1/30", "fdfe:dcba:9876::1/126"];
+const TUN_MTU: u32 = 9000;
+
+static TUN_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunStatus {
+    /// This build knows how to route the system on this platform.
+    pub supported: bool,
+    /// The bridge is downloaded and runs.
+    pub installed: bool,
+    /// The bridge is taking the default route now.
+    pub active: bool,
+    pub detail: String,
+    pub version: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    detail: String,
+}
+
+fn emit(app: &AppHandle, detail: impl Into<String>) {
+    let _ = app.emit(
+        "tun-progress",
+        Progress {
+            detail: detail.into(),
+        },
+    );
+}
+
+pub fn supported() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows"
+    ))
+}
+
+fn tun_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not find the app data folder: {error}"))?
+        .join("tun");
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+fn bridge_name() -> &'static str {
+    if cfg!(windows) {
+        "sing-box.exe"
+    } else {
+        "sing-box"
+    }
+}
+
+fn bridge_path(dir: &Path) -> PathBuf {
+    dir.join(bridge_name())
+}
+
+fn pid_path(dir: &Path) -> PathBuf {
+    dir.join("sing-box.pid")
+}
+
+fn stop_path(dir: &Path) -> PathBuf {
+    dir.join("stop")
+}
+
+fn config_path(dir: &Path) -> PathBuf {
+    dir.join("config.json")
+}
+
+fn log_path(dir: &Path) -> PathBuf {
+    dir.join("sing-box.log")
+}
+
+fn is_loopback(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback() || addr.ip().is_unspecified()
+}
+
+/// The proxy address sing-box dials. An unspecified bind listens on every interface; the
+/// bridge is local, so it always talks to the loopback address of that port.
+fn proxy_address(addr: SocketAddr) -> (String, u16) {
+    let host = if addr.ip().is_unspecified() || addr.ip().is_loopback() {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    (host, addr.port())
+}
+
+fn config(socks: SocketAddr, engine: &Path) -> serde_json::Value {
+    let (host, port) = proxy_address(socks);
+    let engine_path = engine.display().to_string();
+
+    serde_json::json!({
+        "log": { "level": "warn", "timestamp": true },
+        "dns": {
+            "servers": [
+                { "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" },
+                { "type": "local", "tag": "local" }
+            ],
+            "final": "remote"
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "address": TUN_ADDRESS,
+                "mtu": TUN_MTU,
+                "auto_route": true,
+                "strict_route": true,
+                "dns_mode": "hijack"
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "socks",
+                "tag": "proxy",
+                "server": host,
+                "server_port": port,
+                "version": "5"
+            },
+            { "type": "direct", "tag": "direct" }
+        ],
+        "route": {
+            "rules": [
+                // Sniffing identifies the protocol of each connection before routing it.
+                { "action": "sniff" },
+                // The engine keeps its own path to the network. Routing its packets back into
+                // the tunnel would send every connection around a loop.
+                { "process_path": [engine_path], "action": "route", "outbound": "direct" },
+                { "process_name": ["aether", "aether.exe"], "action": "route", "outbound": "direct" },
+                // Local networks stay reachable, and loopback never enters the tunnel.
+                { "ip_is_private": true, "action": "route", "outbound": "direct" }
+            ],
+            "final": "proxy",
+            "default_domain_resolver": "local",
+            "auto_detect_interface": true
+        }
+    })
+}
+
+/// Read the status without touching anything privileged.
+pub fn status(app: &AppHandle) -> TunStatus {
+    if !supported() {
+        return TunStatus {
+            supported: false,
+            installed: false,
+            active: false,
+            detail: format!(
+                "System-wide routing is not available on {}.",
+                std::env::consts::OS
+            ),
+            version: None,
+        };
+    }
+    let Ok(dir) = tun_dir(app) else {
+        return TunStatus {
+            supported: true,
+            installed: false,
+            active: false,
+            detail: "The app data folder is not readable.".to_string(),
+            version: None,
+        };
+    };
+
+    let bridge = bridge_path(&dir);
+    let version = path_version(&bridge);
+    let installed = version.is_some();
+
+    let (active, detail) = match running_pid(&dir) {
+        Some(pid) if stop_path(&dir).exists() => {
+            (true, format!("Taking the routes back (process {pid})."))
+        }
+        Some(_) => (
+            true,
+            "Every app uses the tunnel. Local networks stay direct.".to_string(),
+        ),
+        None => (
+            false,
+            if installed {
+                "Off. Apps use the tunnel only when you point them at the proxy.".to_string()
+            } else {
+                "Off. Turning this on installs the bridge once, then asks for administrator \
+                 rights."
+                    .to_string()
+            },
+        ),
+    };
+
+    TunStatus {
+        supported: true,
+        installed,
+        active,
+        detail,
+        version,
+    }
+}
+
+fn path_version(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let output = Command::new(path)
+        .arg("version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    }
+    text.lines().next().map(|line| line.to_string())
+}
+
+/// Pid from the file when that process still exists. A root process answers EPERM to a
+/// plain signal, which still proves it is alive.
+fn running_pid(dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(pid_path(dir)).ok()?;
+    let pid: u32 = raw.trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(pid as i32, 0) };
+        if result == 0 {
+            return Some(pid);
+        }
+        let alive = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if alive {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if text.contains(&pid.to_string()) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Turn system routing on. The engine has to be up, because the tunnel is the only way out.
+pub async fn start(
+    app: &AppHandle,
+    settings: &fields::Settings,
+    binary_path: Option<&str>,
+) -> Result<TunStatus, String> {
+    let _guard = Busy::acquire()?;
+
+    if !supported() {
+        return Err(format!(
+            "System-wide routing is not available on {}.",
+            std::env::consts::OS
+        ));
+    }
+    if !crate::tunnel::is_running(app) {
+        return Err("Start the tunnel first, then send the system through it.".into());
+    }
+
+    let socks = fields::socks_addr(settings)?;
+    if !is_loopback(socks) {
+        return Err(format!(
+            "{socks} is not a loopback address. System routing talks to the proxy over the \
+             loopback interface, so set the bind address to 127.0.0.1 on the Connection view."
+        ));
+    }
+
+    let engine = binary::resolve(app, binary_path).ok_or_else(|| {
+        "The engine is not installed, so there is no tunnel to route into.".to_string()
+    })?;
+
+    let dir = tun_dir(app)?;
+    let current = status(app);
+    if current.active {
+        return Ok(current);
+    }
+
+    emit(app, "Checking the bridge");
+    let bridge = ensure_installed(app, &dir).await?;
+
+    let document = config(socks, &engine.path);
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("Could not write the bridge configuration: {error}"))?;
+    let cfg = config_path(&dir);
+    fs::write(&cfg, text).map_err(|error| format!("Could not write {}: {error}", cfg.display()))?;
+
+    emit(app, "Checking the routing configuration");
+    check_config(&bridge, &cfg)?;
+
+    let _ = fs::remove_file(stop_path(&dir));
+    let _ = fs::remove_file(pid_path(&dir));
+    let log = log_path(&dir);
+    let _ = fs::write(&log, b"");
+
+    emit(app, "Waiting for your permission");
+    // The password dialog and the first two seconds of the bridge are blocking work.
+    let dir_for_task = dir.clone();
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        launch_supervisor(&dir_for_task)?;
+        wait_until_running(&app_for_task, &dir_for_task)
+    })
+    .await
+    .map_err(|error| format!("The launch task failed: {error}"))?
+}
+
+/// Turn system routing off. The supervisor sees the stop file and takes the bridge down,
+/// which restores the routes sing-box added.
+pub fn stop(app: &AppHandle) -> Result<TunStatus, String> {
+    let dir = tun_dir(app)?;
+    if running_pid(&dir).is_none() {
+        let _ = fs::remove_file(stop_path(&dir));
+        return Ok(status(app));
+    }
+
+    emit(app, "Taking the routes back");
+    fs::write(stop_path(&dir), b"stop")
+        .map_err(|error| format!("Could not ask the bridge to stop: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if running_pid(&dir).is_none() {
+            let _ = fs::remove_file(pid_path(&dir));
+            return Ok(status(app));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    Err(
+        "The bridge did not stop in time. Restart the client, or run `sing-box` once as \
+         administrator to let it restore the routes."
+            .into(),
+    )
+}
+
+/// Best effort, from paths that cannot report an error: tunnel exit and app shutdown.
+pub fn stop_quiet(app: &AppHandle) {
+    if !supported() {
+        return;
+    }
+    let Ok(dir) = tun_dir(app) else {
+        return;
+    };
+    if running_pid(&dir).is_some() {
+        let _ = fs::write(stop_path(&dir), b"stop");
+    }
+}
+
+fn wait_until_running(app: &AppHandle, dir: &Path) -> Result<TunStatus, String> {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut seen_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        if log_has_fatal(dir) {
+            let _ = fs::remove_file(pid_path(dir));
+            return Err(match log_tail(dir, 8) {
+                Some(tail) => format!("The bridge could not start.\n{tail}"),
+                None => "The bridge could not start.".to_string(),
+            });
+        }
+
+        match running_pid(dir) {
+            Some(_) => {
+                let first = *seen_at.get_or_insert_with(Instant::now);
+                // The interface is configured before the process settles; a fatal error
+                // takes it down within the first moment. A short pause separates the two.
+                if first.elapsed() >= Duration::from_secs(2)
+                    || log_contains(dir, "sing-box started")
+                    || log_contains(dir, "started service")
+                {
+                    return Ok(status(app));
+                }
+            }
+            None if seen_at.is_some() => {
+                let _ = fs::remove_file(pid_path(dir));
+                return Err(match log_tail(dir, 8) {
+                    Some(tail) => format!("The bridge stopped while starting.\n{tail}"),
+                    None => "The bridge stopped while starting.".to_string(),
+                });
+            }
+            None => {}
+        }
+
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    if running_pid(dir).is_some() {
+        return Ok(status(app));
+    }
+    let _ = fs::remove_file(pid_path(dir));
+    match log_tail(dir, 8) {
+        Some(tail) => Err(format!(
+            "The bridge did not start within 25 seconds. This is the end of its log:\n{tail}"
+        )),
+        None => Err(
+            "The bridge did not start. The password prompt may have been refused, \
+                     or the system blocked the interface."
+                .into(),
+        ),
+    }
+}
+
+fn log_has_fatal(dir: &Path) -> bool {
+    #[allow(unused_mut)]
+    let mut text = fs::read_to_string(log_path(dir)).unwrap_or_default();
+    #[cfg(windows)]
+    {
+        if let Ok(more) = fs::read_to_string(dir.join("sing-box.err.log")) {
+            text.push_str(&more);
+        }
+    }
+    text.contains("FATAL") || text.contains("panic:")
+}
+
+fn log_contains(dir: &Path, needle: &str) -> bool {
+    fs::read_to_string(log_path(dir))
+        .map(|text| text.contains(needle))
+        .unwrap_or(false)
+}
+
+fn log_tail(dir: &Path, lines: usize) -> Option<String> {
+    #[allow(unused_mut)]
+    let mut text = fs::read_to_string(log_path(dir)).unwrap_or_default();
+    #[cfg(windows)]
+    {
+        if let Ok(more) = fs::read_to_string(dir.join("sing-box.err.log")) {
+            text.push_str(&more);
+        }
+    }
+    let all: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let start = all.len().saturating_sub(lines);
+    Some(all[start..].join("\n"))
+}
+
+fn check_config(bridge: &Path, cfg: &Path) -> Result<(), String> {
+    let output = Command::new(bridge)
+        .args(["check", "-c"])
+        .arg(cfg)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("Could not run {}: {error}", bridge.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(format!(
+        "The bridge rejected its configuration.\n{}",
+        if text.is_empty() {
+            "No message was given."
+        } else {
+            &text
+        }
+    ))
+}
+
+// ---------------------------------------------------------------- installing the bridge
+
+fn asset_name() -> Result<&'static str, String> {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            return Ok("sing-box-1.14.9-darwin-arm64.tar.gz");
+        }
+        if cfg!(target_arch = "x86_64") {
+            // The regular build is stamped for a very recent macOS; the legacy one still
+            // runs on the Intel releases this app supports.
+            return Ok("sing-box-1.14.9-darwin-amd64-legacy-macos-10.13.tar.gz");
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if cfg!(target_arch = "x86_64") {
+            return Ok("sing-box-1.14.9-windows-amd64.zip");
+        }
+        if cfg!(target_arch = "aarch64") {
+            return Ok("sing-box-1.14.9-windows-arm64.zip");
+        }
+    }
+    if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            // Static musl build: one file that runs on glibc and musl distributions alike.
+            return Ok("sing-box-1.14.9-linux-amd64-musl.tar.gz");
+        }
+        if cfg!(target_arch = "aarch64") {
+            return Ok("sing-box-1.14.9-linux-arm64-musl.tar.gz");
+        }
+    }
+    Err(format!(
+        "There is no bridge build for {} {}. System-wide routing is off; the proxy still \
+         works.",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ))
+}
+
+async fn ensure_installed(app: &AppHandle, dir: &Path) -> Result<PathBuf, String> {
+    let bridge = bridge_path(dir);
+    if path_version(&bridge).is_some() {
+        return Ok(bridge);
+    }
+
+    let wanted = asset_name()?;
+    emit(app, "Looking up the bridge");
+    let client = binary::api_client()?;
+    let response = client
+        .get(SING_BOX_RELEASE_API)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach GitHub: {error}"))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "GitHub answered {status} while looking for the bridge."
+        ));
+    }
+    let release: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| format!("GitHub sent an unreadable reply: {error}"))?;
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|asset| asset["name"].as_str() == Some(wanted))
+        })
+        .ok_or_else(|| format!("Release {SING_BOX_TAG} has no {wanted}."))?;
+
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or("The bridge asset has no download URL.")?;
+    let total = asset["size"].as_u64().unwrap_or(0);
+    let expected = binary::expected_sha(asset, url).await?;
+
+    let archive = dir.join(wanted);
+    let _ = fs::remove_file(&archive);
+    emit(app, "Downloading the bridge");
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("The bridge download failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("GitHub answered {status} for the bridge download."));
+    }
+    let mut file = tokio::fs::File::create(&archive)
+        .await
+        .map_err(|error| format!("Could not create {}: {error}", archive.display()))?;
+    let mut stream = response.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("The bridge download stopped: {error}"))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| format!("Could not write the bridge: {error}"))?;
+        downloaded += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            emit(
+                app,
+                format!(
+                    "Downloading the bridge, {} of {}",
+                    human(downloaded),
+                    human(total)
+                ),
+            );
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|error| format!("Could not finish the bridge download: {error}"))?;
+    drop(file);
+
+    emit(app, "Checking the bridge checksum");
+    let to_hash = archive.clone();
+    let actual = tauri::async_runtime::spawn_blocking(move || binary::sha256_file(&to_hash))
+        .await
+        .map_err(|error| format!("The checksum task failed: {error}"))??;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        let _ = fs::remove_file(&archive);
+        return Err(
+            "The bridge download did not match its published checksum and was discarded.".into(),
+        );
+    }
+
+    emit(app, "Installing the bridge");
+    let unpack = dir.join("unpack");
+    let _ = fs::remove_dir_all(&unpack);
+    let archive_for_task = archive.clone();
+    let unpack_for_task = unpack.clone();
+    let wanted_name = bridge_name();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        extract(&archive_for_task, &unpack_for_task)?;
+        find_named(&unpack_for_task, wanted_name)
+            .ok_or_else(|| format!("The bridge archive did not contain {wanted_name}."))
+    })
+    .await
+    .map_err(|error| format!("The install task failed: {error}"))??;
+
+    let installed = bridge.clone();
+    fs::copy(&found, &installed)
+        .map_err(|error| format!("Could not install {}: {error}", installed.display()))?;
+    make_executable(&installed)?;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&unpack);
+
+    #[cfg(windows)]
+    ensure_wintun(app, dir).await?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(dir)
+            .status();
+    }
+
+    if path_version(&installed).is_none() {
+        return Err(
+            "The bridge was installed but does not run. On macOS, allow it in System Settings \
+             under Privacy & Security, then try again."
+                .into(),
+        );
+    }
+    Ok(installed)
+}
+
+fn extract(archive: &Path, into: &Path) -> Result<(), String> {
+    fs::create_dir_all(into)
+        .map_err(|error| format!("Could not create {}: {error}", into.display()))?;
+    let flag = if archive
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(|name| name.ends_with(".zip"))
+        .unwrap_or(false)
+    {
+        "-xf"
+    } else {
+        "-xzf"
+    };
+    let output = Command::new("tar")
+        .arg(flag)
+        .arg(archive)
+        .arg("-C")
+        .arg(into)
+        .output()
+        .map_err(|error| format!("Could not run tar: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not unpack the bridge: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|value| value.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn make_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("Could not mark {} executable: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn ensure_wintun(app: &AppHandle, dir: &Path) -> Result<(), String> {
+    let target = dir.join("wintun.dll");
+    if target.is_file() {
+        return Ok(());
+    }
+    emit(app, "Downloading the Windows network driver");
+    let client = binary::api_client()?;
+    let response = client
+        .get(WINTUN_URL)
+        .send()
+        .await
+        .map_err(|error| format!("Could not download the network driver: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "wintun.net answered {status} for the network driver."
+        ));
+    }
+    let archive = dir.join("wintun.zip");
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("The network driver download stopped: {error}"))?;
+    fs::write(&archive, &bytes)
+        .map_err(|error| format!("Could not save the network driver: {error}"))?;
+
+    use sha2::{Digest, Sha256};
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(WINTUN_SHA) {
+        let _ = fs::remove_file(&archive);
+        return Err(
+            "The network driver download did not match its checksum and was discarded.".into(),
+        );
+    }
+
+    let unpack = dir.join("wintun-unpack");
+    let _ = fs::remove_dir_all(&unpack);
+    extract(&archive, &unpack)?;
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let found = unpack
+        .join("wintun")
+        .join("bin")
+        .join(arch)
+        .join("wintun.dll");
+    if !found.is_file() {
+        return Err("The network driver archive did not contain wintun.dll.".into());
+    }
+    fs::copy(&found, &target).map_err(|error| format!("Could not install wintun.dll: {error}"))?;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&unpack);
+    Ok(())
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+// ---------------------------------------------------------------- the elevated supervisor
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn applescript_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(unix)]
+fn supervisor_script(dir: &Path, gui_pid: u32) -> String {
+    let dir = dir.display().to_string();
+    format!(
+        r#"#!/bin/sh
+# Runs as administrator. Starts the bridge, then takes it down when the client asks or exits.
+DIR={dir}
+GUI={gui}
+STOP="$DIR/stop"
+PIDFILE="$DIR/sing-box.pid"
+rm -f "$STOP"
+if [ -f "$PIDFILE" ]; then
+  old=$(cat "$PIDFILE" 2>/dev/null || true)
+  if [ -n "$old" ]; then kill -TERM "$old" 2>/dev/null || true; fi
+fi
+nohup "$DIR/sing-box" run -c "$DIR/config.json" >> "$DIR/sing-box.log" 2>&1 &
+child=$!
+echo "$child" > "$PIDFILE"
+while kill -0 "$child" 2>/dev/null; do
+  if [ -f "$STOP" ]; then break; fi
+  kill -0 "$GUI" 2>/dev/null || break
+  sleep 1
+done
+kill -TERM "$child" 2>/dev/null || true
+n=0
+while kill -0 "$child" 2>/dev/null && [ "$n" -lt 40 ]; do
+  sleep 0.5
+  n=$((n + 1))
+done
+kill -KILL "$child" 2>/dev/null || true
+wait "$child" 2>/dev/null || true
+rm -f "$PIDFILE"
+"#,
+        dir = shell_quote(&dir),
+        gui = gui_pid
+    )
+}
+
+#[cfg(windows)]
+fn supervisor_script(dir: &Path, gui_pid: u32) -> String {
+    let dir = dir.display().to_string();
+    let dir_q = powershell_quote(&dir);
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$dir = {dir_q}
+$gui = {gui}
+$stop = Join-Path $dir 'stop'
+Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
+$out = Join-Path $dir 'sing-box.log'
+$err = Join-Path $dir 'sing-box.err.log'
+# Start-Process joins an argument array with spaces without quoting, and the app data path
+# contains spaces. One pre-quoted string keeps the configuration path intact.
+$args = 'run -c "' + (Join-Path $dir 'config.json') + '"'
+$p = Start-Process -FilePath (Join-Path $dir 'sing-box.exe') -ArgumentList $args -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+Set-Content -LiteralPath (Join-Path $dir 'sing-box.pid') -Value $p.Id
+while (-not $p.HasExited) {{
+  if (Test-Path -LiteralPath $stop) {{ break }}
+  if (-not (Get-Process -Id $gui -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 800
+}}
+if (-not $p.HasExited) {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }}
+Remove-Item -LiteralPath (Join-Path $dir 'sing-box.pid') -ErrorAction SilentlyContinue
+"#,
+        dir_q = dir_q,
+        gui = gui_pid
+    )
+}
+
+#[cfg(unix)]
+fn launch_supervisor(dir: &Path) -> Result<(), String> {
+    let script_path = dir.join("supervisor.sh");
+    let script = supervisor_script(dir, std::process::id());
+    fs::write(&script_path, script)
+        .map_err(|error| format!("Could not write {}: {error}", script_path.display()))?;
+    make_executable(&script_path)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let command = format!(
+            "nohup sh {} >/dev/null 2>&1 &",
+            shell_quote(&script_path.display().to_string())
+        );
+        let script = format!(
+            "do shell script {} with administrator privileges",
+            applescript_string(&command)
+        );
+        let output = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("Could not ask for administrator rights: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(elevation_error(&message));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let command = format!(
+            "nohup sh {} >/dev/null 2>&1 &",
+            shell_quote(&script_path.display().to_string())
+        );
+        let output = Command::new("pkexec")
+            .args(["sh", "-c", &command])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "System-wide routing needs pkexec, which this system does not have. Install \
+                     polkit, or keep using the proxy."
+                        .to_string()
+                } else {
+                    format!("Could not ask for administrator rights: {error}")
+                }
+            })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(elevation_error(&message));
+    }
+    #[allow(unreachable_code)]
+    {
+        Err("System-wide routing is not available on this platform.".into())
+    }
+}
+
+#[cfg(windows)]
+fn launch_supervisor(dir: &Path) -> Result<(), String> {
+    let script_path = dir.join("supervisor.ps1");
+    let script = supervisor_script(dir, std::process::id());
+    fs::write(&script_path, script)
+        .map_err(|error| format!("Could not write {}: {error}", script_path.display()))?;
+
+    // powershell.exe parses its own command line with double quotes, so the path has to
+    // keep them through the outer single-quoted argument.
+    let script = script_path.display().to_string().replace('"', "\\\"");
+    let inner = format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\"");
+    let command = format!(
+        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList {}",
+        powershell_quote(&inner)
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("Could not ask for administrator rights: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if message.is_empty() {
+        return Err("Administrator rights were refused, so the system was left untouched.".into());
+    }
+    Err(format!(
+        "Administrator rights were refused, so the system was left untouched.\n{message}"
+    ))
+}
+
+fn elevation_error(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("user canceled") || lower.contains("-128") {
+        return "Administrator rights were refused, so the system was left untouched.".into();
+    }
+    if message.is_empty() {
+        return "The system did not grant administrator rights, so nothing changed.".into();
+    }
+    format!("The system did not grant administrator rights, so nothing changed.\n{message}")
+}
+
+struct Busy;
+
+impl Busy {
+    fn acquire() -> Result<Self, String> {
+        TUN_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| Self)
+            .map_err(|_| "A system routing change is already running.".to_string())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        TUN_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socks() -> SocketAddr {
+        "127.0.0.1:1819".parse().unwrap()
+    }
+
+    #[test]
+    fn the_configuration_points_the_bridge_at_the_proxy() {
+        let document = config(socks(), Path::new("/opt/aether"));
+        assert_eq!(document["outbounds"][0]["type"], "socks");
+        assert_eq!(document["outbounds"][0]["server"], "127.0.0.1");
+        assert_eq!(document["outbounds"][0]["server_port"], 1819);
+        assert_eq!(document["route"]["final"], "proxy");
+        assert_eq!(document["inbounds"][0]["auto_route"], true);
+        assert_eq!(document["inbounds"][0]["dns_mode"], "hijack");
+    }
+
+    /// The engine's own packets must not re-enter the tunnel, or every connection loops.
+    #[test]
+    fn the_engine_is_routed_directly() {
+        let document = config(socks(), Path::new("/opt/aether"));
+        let rules = document["route"]["rules"].as_array().unwrap();
+        let direct = rules.iter().any(|rule| {
+            rule["outbound"] == "direct"
+                && rule["process_path"]
+                    .as_array()
+                    .map(|paths| paths.iter().any(|path| path == "/opt/aether"))
+                    .unwrap_or(false)
+        });
+        assert!(direct, "no rule sends the engine out directly: {rules:?}");
+    }
+
+    #[test]
+    fn a_wildcard_bind_still_dials_loopback() {
+        assert_eq!(
+            proxy_address("0.0.0.0:1819".parse().unwrap()),
+            ("127.0.0.1".to_string(), 1819)
+        );
+        assert_eq!(
+            proxy_address("[::]:1819".parse().unwrap()),
+            ("127.0.0.1".to_string(), 1819)
+        );
+        assert_eq!(
+            proxy_address("127.0.0.1:9050".parse().unwrap()),
+            ("127.0.0.1".to_string(), 9050)
+        );
+        assert_eq!(
+            proxy_address("192.168.1.5:1819".parse().unwrap()),
+            ("192.168.1.5".to_string(), 1819)
+        );
+    }
+
+    #[test]
+    fn only_loopback_and_wildcard_binds_can_be_routed() {
+        assert!(is_loopback("127.0.0.1:1819".parse().unwrap()));
+        assert!(is_loopback("[::1]:1819".parse().unwrap()));
+        assert!(is_loopback("0.0.0.0:1819".parse().unwrap()));
+        assert!(!is_loopback("192.168.1.5:1819".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_supervisor_quotes_paths_and_follows_the_client() {
+        let dir = Path::new("/Users/me/Library/Application Support/aether.client.desktop/tun");
+        let script = supervisor_script(dir, 4242);
+        assert!(script.contains("GUI=4242"));
+        assert!(script.contains("sing-box.pid"));
+        assert!(script.contains("stop"));
+        #[cfg(unix)]
+        assert!(script.contains("Application Support"));
+    }
+
+    #[test]
+    #[ignore = "needs AETHER_TEST_BRIDGE_ARCHIVE pointing at a real sing-box archive"]
+    fn installs_a_real_bridge_archive_and_checks_the_configuration() {
+        let archive = PathBuf::from(std::env::var("AETHER_TEST_BRIDGE_ARCHIVE").unwrap());
+        let root = std::env::temp_dir().join(format!("aether-bridge-real-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let unpack = root.join("unpack");
+
+        extract(&archive, &unpack).unwrap();
+        let found = find_named(&unpack, bridge_name()).expect("the bridge is missing");
+        let target = root.join(bridge_name());
+        fs::copy(&found, &target).unwrap();
+        make_executable(&target).unwrap();
+
+        let version = path_version(&target).expect("the bridge did not run");
+        assert!(version.contains("1.14.9"), "{version}");
+
+        let cfg = root.join("config.json");
+        fs::write(
+            &cfg,
+            serde_json::to_string_pretty(&config(socks(), Path::new("/opt/aether"))).unwrap(),
+        )
+        .unwrap();
+        check_config(&target, &cfg).expect("the bridge rejected the configuration");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs the supervisor script for a few seconds"]
+    fn the_supervisor_stops_when_the_stop_file_appears() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("aether-tun-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("tun");
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("sing-box");
+        fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("config.json"), "{}").unwrap();
+
+        let script = dir.join("supervisor.sh");
+        fs::write(&script, supervisor_script(&dir, std::process::id())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runner = Command::new("sh").arg(&script).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running_pid(&dir).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(running_pid(&dir).is_some(), "the bridge was not started");
+
+        fs::write(dir.join("stop"), "stop").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while running_pid(&dir).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = runner.wait();
+        assert!(
+            running_pid(&dir).is_none(),
+            "the bridge survived the stop file"
+        );
+        assert!(!pid_path(&dir).exists(), "the pid file was left behind");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn small_sizes_read_as_bytes() {
+        assert_eq!(human(512), "512 B");
+        assert_eq!(human(29 * 1024 * 1024), "29.0 MiB");
+    }
+}

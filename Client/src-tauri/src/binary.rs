@@ -297,7 +297,7 @@ fn rate_limit_hint(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
-fn api_client() -> Result<reqwest::Client, String> {
+pub(crate) fn api_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(format!(
             "Aether - Client/{} (+{PROJECT_URL})",
@@ -453,34 +453,47 @@ fn install_from_archive(
         ));
     }
 
+    install_payload(extract_root, target_dir)
+}
+
+/// Copy the release payload, not just the engine.
+///
+/// Aether starts `psiphon-tunnel-core` from the folder beside its own executable and from
+/// `pt/` under it (`aether/src/psiphon.rs`), and it does the same for `lyrebird`. Installing
+/// only `aether` left those behind and made `--handshake-via` fail with "psiphon needs the
+/// psiphon-tunnel-core console client". So the directory that holds the engine is installed
+/// whole: the engine, `pt/`, and the licences that travel with them.
+fn install_payload(extract_root: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     let found = find_named(extract_root, bin_name()).ok_or_else(|| {
         format!(
             "The archive did not contain {}. Nothing was installed.",
             bin_name()
         )
     })?;
+    let payload = found
+        .parent()
+        .ok_or_else(|| "The unpacked archive has no usable folder.".to_string())?
+        .to_path_buf();
+
+    clear_dir(target_dir)?;
+    copy_tree(&payload, target_dir)?;
 
     let target = target_dir.join(bin_name());
-    if target.exists() {
-        fs::remove_file(&target).map_err(|error| {
-            format!(
-                "Could not replace {}: {error}. Stop any running Aether process and try again.",
-                target.display()
-            )
-        })?;
+    if !target.is_file() {
+        return Err(format!(
+            "The archive held {} but it was not installed. Nothing is usable.",
+            bin_name()
+        ));
     }
-    fs::copy(&found, &target).map_err(|error| {
-        format!(
-            "Could not install the binary to {}: {error}",
-            target.display()
-        )
-    })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
-            .map_err(|error| format!("Could not mark the binary executable: {error}"))?;
+    mark_executable(&target)?;
+    for transport in ["psiphon-tunnel-core", "psiphon", "lyrebird"] {
+        let candidate = target_dir
+            .join("pt")
+            .join(format!("{transport}{}", exe_suffix()));
+        if candidate.is_file() {
+            mark_executable(&candidate)?;
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -488,12 +501,81 @@ fn install_from_archive(
         // A downloaded archive is quarantined. The checksum already proved where it came
         // from; clear the flag so Gatekeeper does not refuse the child process.
         let _ = Command::new("xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(&target)
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(target_dir)
             .status();
     }
 
     Ok(target)
+}
+
+fn exe_suffix() -> &'static str {
+    if cfg!(windows) {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// Empty the managed `bin` folder before a reinstall so a transport from an older release
+/// cannot linger next to a newer engine.
+fn clear_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("Could not read {}: {error}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(|error| {
+            format!(
+                "Could not replace {}: {error}. Stop any running Aether process and try again.",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to)
+        .map_err(|error| format!("Could not create {}: {error}", to.display()))?;
+    let entries = fs::read_dir(from)
+        .map_err(|error| format!("Could not read {}: {error}", from.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let destination = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &destination)?;
+        } else {
+            fs::copy(&path, &destination).map_err(|error| {
+                format!(
+                    "Could not install {} to {}: {error}",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn mark_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("Could not mark {} executable: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -514,7 +596,7 @@ fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut file =
         fs::File::open(path).map_err(|error| format!("Could not open the download: {error}"))?;
@@ -532,7 +614,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-async fn expected_sha(asset: &serde_json::Value, url: &str) -> Result<String, String> {
+pub(crate) async fn expected_sha(asset: &serde_json::Value, url: &str) -> Result<String, String> {
     if let Some(digest) = asset["digest"].as_str() {
         if let Some(hash) = digest.strip_prefix("sha256:") {
             if is_sha256(hash) {
@@ -582,10 +664,8 @@ fn asset_name() -> Result<&'static str, String> {
             return Ok("aether-macos-x86_64.tar.gz");
         }
     }
-    if cfg!(target_os = "windows") {
-        if cfg!(target_arch = "x86_64") {
-            return Ok("aether-windows-x86_64.zip");
-        }
+    if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+        return Ok("aether-windows-x86_64.zip");
     }
     if cfg!(target_os = "linux") {
         if cfg!(target_arch = "x86_64") {
@@ -631,5 +711,121 @@ impl DownloadGuard {
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         DOWNLOADING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("aether-client-binary-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The release archive unpacks to a folder holding the engine, `pt/` and `LICENSES/`.
+    /// Installing used to copy the engine alone, leaving `--handshake-via` without its
+    /// transport. This pins the whole payload down.
+    #[test]
+    #[ignore = "needs AETHER_TEST_ARCHIVE pointing at a real release archive"]
+    fn installs_a_real_release_archive() {
+        let archive = PathBuf::from(std::env::var("AETHER_TEST_ARCHIVE").unwrap());
+        let root = scratch("real");
+        let extract = root.join("extract");
+        let target = root.join("bin");
+        let installed = install_from_archive(&archive, &extract, &target).unwrap();
+        assert!(installed.is_file());
+        assert!(target.join("pt").join("psiphon-tunnel-core").is_file());
+        assert!(target.join("pt").join("lyrebird").is_file());
+        println!("installed into {}", target.display());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installs_the_transports_beside_the_engine() {
+        let root = scratch("payload");
+        let extract = root.join("extract").join("aether-macos-arm64");
+        fs::create_dir_all(extract.join("pt")).unwrap();
+        fs::create_dir_all(extract.join("LICENSES")).unwrap();
+        fs::write(extract.join(bin_name()), b"engine").unwrap();
+        fs::write(extract.join("pt").join("psiphon-tunnel-core"), b"psiphon").unwrap();
+        fs::write(extract.join("pt").join("lyrebird"), b"lyrebird").unwrap();
+        fs::write(extract.join("LICENSES").join("psiphon.txt"), b"notice").unwrap();
+
+        let target = root.join("bin");
+        let installed = install_payload(&extract, &target).unwrap();
+
+        assert_eq!(installed, target.join(bin_name()));
+        assert!(target.join(bin_name()).is_file());
+        assert!(target.join("pt").join("psiphon-tunnel-core").is_file());
+        assert!(target.join("pt").join("lyrebird").is_file());
+        assert!(target.join("LICENSES").join("psiphon.txt").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o111;
+            assert_ne!(mode(target.join(bin_name())), 0);
+            assert_ne!(mode(target.join("pt").join("psiphon-tunnel-core")), 0);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A reinstall must not leave a transport from the previous release behind.
+    #[test]
+    fn reinstalling_replaces_the_previous_folder() {
+        let root = scratch("reinstall");
+        let target = root.join("bin");
+        fs::create_dir_all(target.join("pt")).unwrap();
+        fs::write(target.join("pt").join("stale-transport"), b"old").unwrap();
+
+        let extract = root.join("extract");
+        fs::create_dir_all(extract.join("pt")).unwrap();
+        fs::write(extract.join(bin_name()), b"engine").unwrap();
+        fs::write(extract.join("pt").join("psiphon-tunnel-core"), b"psiphon").unwrap();
+
+        install_payload(&extract, &target).unwrap();
+
+        assert!(!target.join("pt").join("stale-transport").exists());
+        assert!(target.join("pt").join("psiphon-tunnel-core").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_nested_payload_folder_is_detected() {
+        let root = scratch("nested");
+        let extract = root.join("extract");
+        let nested = extract.join("release").join("aether");
+        fs::create_dir_all(nested.join("pt")).unwrap();
+        fs::write(nested.join(bin_name()), b"engine").unwrap();
+        fs::write(nested.join("pt").join("psiphon-tunnel-core"), b"psiphon").unwrap();
+
+        let target = root.join("bin");
+        install_payload(&extract, &target).unwrap();
+
+        assert!(target.join(bin_name()).is_file());
+        assert!(target.join("pt").join("psiphon-tunnel-core").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_archive_without_the_engine_installs_nothing() {
+        let root = scratch("empty");
+        let extract = root.join("extract");
+        fs::create_dir_all(extract.join("pt")).unwrap();
+        fs::write(extract.join("pt").join("psiphon-tunnel-core"), b"psiphon").unwrap();
+
+        let target = root.join("bin");
+        let error = install_payload(&extract, &target).unwrap_err();
+        assert!(error.contains(bin_name()));
+        assert!(!target.join(bin_name()).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

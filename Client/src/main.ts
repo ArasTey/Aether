@@ -82,6 +82,18 @@ interface DownloadProgress {
   total: number;
 }
 
+interface TunStatus {
+  supported: boolean;
+  installed: boolean;
+  active: boolean;
+  detail: string;
+  version: string | null;
+}
+
+interface TunProgress {
+  detail: string;
+}
+
 type Values = Record<string, string>;
 
 
@@ -114,6 +126,14 @@ let values: Values = {};
 let binaryPath = localStorage.getItem(BINARY_KEY) ?? "";
 let phase = "stopped";
 let scanning = false;
+let tun: TunStatus = {
+  supported: false,
+  installed: false,
+  active: false,
+  detail: "",
+  version: null,
+};
+let tunBusy = false;
 let previewTimer = 0;
 let toastTimer = 0;
 
@@ -462,6 +482,74 @@ function refreshProxy(): void {
 }
 
 
+function tunNote(message: string, tone: "info" | "error" = "info"): void {
+  const node = el<HTMLParagraphElement>("#tun-note");
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearTunNote(): void {
+  const node = el<HTMLParagraphElement>("#tun-note");
+  node.hidden = true;
+  node.textContent = "";
+}
+
+function paintTun(): void {
+  const box = el<HTMLInputElement>("#tun");
+  const word = el<HTMLElement>("#tun-word");
+  const badge = el<HTMLElement>("#tun-state");
+
+  box.checked = tun.active;
+  word.textContent = tun.active ? "On" : "Off";
+  box.disabled =
+    tunBusy || !tun.supported || !["starting", "connected"].includes(phase);
+
+  const version = tun.version?.replace(/^sing-box version /, "");
+  badge.textContent = !tun.supported
+    ? "unavailable"
+    : tun.installed
+      ? version
+        ? `bridge ${version}`
+        : "bridge ready"
+      : "bridge not installed";
+}
+
+async function refreshTun(): Promise<void> {
+  try {
+    tun = await invoke<TunStatus>("tun_status");
+    paintTun();
+  } catch (error) {
+    tunNote(String(error), "error");
+  }
+}
+
+async function toggleTun(): Promise<void> {
+  const box = el<HTMLInputElement>("#tun");
+  const wanted = box.checked;
+  tunBusy = true;
+  clearTunNote();
+  paintTun();
+  try {
+    tun = await invoke<TunStatus>(
+      wanted ? "start_system_route" : "stop_system_route",
+      wanted ? { settings: values, binaryPath: binaryPath || null } : {},
+    );
+    toast(
+      wanted
+        ? "Every app now uses the tunnel."
+        : "System traffic is back on the normal route.",
+    );
+  } catch (error) {
+    tunNote(String(error), "error");
+    await refreshTun();
+  } finally {
+    tunBusy = false;
+    paintTun();
+  }
+}
+
+
 function renderState(state: TunnelState): void {
   phase = state.phase;
   scanning = false;
@@ -471,6 +559,12 @@ function renderState(state: TunnelState): void {
   el<HTMLButtonElement>("#start").disabled = running;
   el<HTMLButtonElement>("#stop").disabled = !running;
   el<HTMLButtonElement>("#check").disabled = !["starting", "connected"].includes(phase);
+  paintTun();
+
+  // The backend takes system routing down with the tunnel; read that back once it settles.
+  if (!running && tun.active) {
+    window.setTimeout(() => void refreshTun(), 1200);
+  }
 }
 
 function paintState(detail?: string): void {
@@ -611,6 +705,7 @@ function bindActions(): void {
   el<HTMLButtonElement>("#open-data").addEventListener("click", () => void openData());
   el<HTMLButtonElement>("#open-project").addEventListener("click", () => void openProject());
   el<HTMLButtonElement>("#register-run").addEventListener("click", () => void register());
+  el<HTMLInputElement>("#tun").addEventListener("change", () => void toggleTun());
 
   const binary = el<HTMLInputElement>("#binary-path");
   binary.value = binaryPath;
@@ -767,6 +862,9 @@ async function bindEvents(): Promise<void> {
     listen<DownloadProgress>("download-progress", (event) =>
       applyDownload(event.payload),
     ),
+    listen<TunProgress>("tun-progress", (event) => {
+      if (tunBusy) tunNote(event.payload.detail);
+    }),
   ]);
 }
 
@@ -810,6 +908,7 @@ async function boot(): Promise<void> {
 
   addLog("system", "Aether - Client is ready.", Date.now());
   void refreshEngine();
+  void refreshTun();
   void updatePreview();
 }
 

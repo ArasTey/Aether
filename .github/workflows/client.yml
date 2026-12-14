@@ -104,6 +104,15 @@ jobs:
             **Download latest** on the Engine screen to fetch the official
             `aether` binary. The client itself does not contain the engine.
 
+            The download now installs the whole release folder, including the
+            `pt/` transports, so "handshake via a region" (Psiphon) works.
+
+            **System traffic** on the Tunnel screen routes every app on the
+            machine through the tunnel. The first use downloads a bridge and
+            asks for administrator rights; it switches off with the tunnel.
+            Data goes through the GPL-3.0 `sing-box` bridge and, on Windows,
+            `wintun`.
+
             The proxy listens on `127.0.0.1:1819` by default and has no
             authentication. Keep it on loopback unless you know why you need
             otherwise.

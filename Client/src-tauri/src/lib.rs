@@ -3,6 +3,7 @@
 
 mod binary;
 mod fields;
+mod tun;
 mod tunnel;
 
 use std::net::SocketAddr;
@@ -82,6 +83,13 @@ fn start_tunnel(
     settings: Settings,
     binary_path: Option<String>,
 ) -> Result<(), String> {
+    if tun::status(&app).active {
+        return Err(
+            "System traffic is routed through the current tunnel. Turn that off before you \
+             start another tunnel."
+                .into(),
+        );
+    }
     tunnel::start(&app, &settings, binary_path.as_deref())
 }
 
@@ -93,6 +101,27 @@ fn stop_tunnel(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn tunnel_status(app: AppHandle) -> tunnel::Status {
     tunnel::status(&app)
+}
+
+#[tauri::command]
+fn tun_status(app: AppHandle) -> tun::TunStatus {
+    tun::status(&app)
+}
+
+#[tauri::command]
+async fn start_system_route(
+    app: AppHandle,
+    settings: Settings,
+    binary_path: Option<String>,
+) -> Result<tun::TunStatus, String> {
+    tun::start(&app, &settings, binary_path.as_deref()).await
+}
+
+#[tauri::command]
+async fn stop_system_route(app: AppHandle) -> Result<tun::TunStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || tun::stop(&app))
+        .await
+        .map_err(|error| format!("The routing task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -394,6 +423,9 @@ pub fn run() {
             stop_tunnel,
             tunnel_status,
             binary_status,
+            tun_status,
+            start_system_route,
+            stop_system_route,
             download_binary,
             release_info,
             app_paths,
@@ -407,12 +439,14 @@ pub fn run() {
         .expect("error while building the Aether - Client window")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                tun::stop_quiet(app);
                 tunnel::shutdown(app);
             }
             tauri::RunEvent::WindowEvent {
                 event: tauri::WindowEvent::CloseRequested { .. },
                 ..
             } => {
+                tun::stop_quiet(app);
                 tunnel::shutdown(app);
                 app.exit(0);
             }

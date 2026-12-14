@@ -228,6 +228,15 @@ await sleep(300);
 await frame(1280, 900);
 await shot(numbered("tunnel-checked-light"));
 
+// System routing on: the switch, its badge, and the note.
+await evaluate("document.querySelector('#tun').click()");
+await waitFor("document.querySelector('#tun-word').textContent === 'On'", "system routing");
+await sleep(300);
+await frame(1280, 900);
+await shot(numbered("tunnel-system-light"));
+await evaluate("document.querySelector('#tun').click()");
+await waitFor("document.querySelector('#tun-word').textContent === 'Off'", "system routing off");
+
 // Engine view.
 await show("engine");
 await sleep(400);
