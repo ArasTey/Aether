@@ -1,9 +1,10 @@
 name: client
 
-# Builds the desktop client in Client/ for macOS, Windows and Linux.
+# Builds the client in Client/ for macOS, Windows, Linux and Android.
 #
-# Push a tag such as client-v0.1.0-alpha.1 to publish a prerelease with the
-# installers. Run the workflow manually to get unsigned artifacts instead.
+# Push a tag such as client-v0.3.0-beta.1 to publish a prerelease with the
+# installers and one APK per Android ABI. Run the workflow manually to get
+# unsigned artifacts instead.
 on:
   push:
     tags: ["client-v*"]
@@ -125,6 +126,11 @@ jobs:
             authentication. Keep it on loopback unless you know why you need
             otherwise.
 
+            On Android, the app carries the engine in-process and runs as the
+            system VPN. Download the APK for your device's architecture:
+            `arm64` for most phones, `armv7` for older 32-bit devices, and
+            `x86_64` for emulators.
+
             These builds are unsigned. On macOS, right-click the app and choose
             Open the first time. On Windows, SmartScreen warns about an unknown
             publisher.
@@ -157,12 +163,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      # v4 ships cmdline-tools 22.0. The older v3 default (16.0) cannot see
+      # platforms;android-37, which the Tauri 2.13 template compiles against.
+      - uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-37 build-tools;36.0.0 ndk;27.3.13750724"
 
@@ -196,15 +204,45 @@ jobs:
         working-directory: Client
         run: bash android/prepare.sh
 
-      - name: Build the APK
+      - name: Build the APKs
         working-directory: Client
         # build.sh finds the pinned NDK under the SDK that setup-android installed and
         # exports the three variables the Tauri CLI, cc and boring-sys each look at.
-        run: npm run android -- --target aarch64
+        # Every ABI gets its own APK so the download is as small as the device allows.
+        run: npm run android -- --target aarch64 armv7 i686 x86_64 --split-per-abi
 
-      - name: Keep the APK
+      - name: Keep the APKs
         uses: actions/upload-artifact@v4
         with:
           name: aether-client-android
           if-no-files-found: error
           path: Client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+      - name: Attach the APKs to the release
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          # The desktop jobs publish the release through tauri-action. Wait for it so
+          # the APKs land on the same release instead of racing to create another one.
+          # A cold desktop build can take a while, so allow up to 30 minutes.
+          for _ in $(seq 1 180); do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 10
+          done
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --prerelease \
+              --title "Aether Client ${tag#client-}" --generate-notes
+          fi
+          mapfile -d '' apks < <(
+            find Client/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print0
+          )
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "No APKs were produced" >&2
+            exit 1
+          fi
+          gh release upload "$tag" --clobber "${apks[@]}"

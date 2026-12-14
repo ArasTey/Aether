@@ -1,7 +1,7 @@
 {
   "name": "aether-client",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A desktop GUI for the Aether censorship-circumvention client",
   "type": "module",
   "scripts": {
