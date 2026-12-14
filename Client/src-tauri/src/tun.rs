@@ -821,6 +821,7 @@ fn human(bytes: u64) -> String {
 
 // ---------------------------------------------------------------- the elevated supervisor
 
+#[cfg_attr(windows, allow(dead_code))]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -830,6 +831,7 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn applescript_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -995,6 +997,7 @@ fn launch_supervisor(dir: &Path) -> Result<(), String> {
     ))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn elevation_error(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     if lower.contains("user canceled") || lower.contains("-128") {
@@ -1087,13 +1090,23 @@ mod tests {
 
     #[test]
     fn the_supervisor_quotes_paths_and_follows_the_client() {
-        let dir = Path::new("/Users/me/Library/Application Support/aether.client.desktop/tun");
+        let dir = Path::new("/Users/me/Application Support/aether client's tun");
         let script = supervisor_script(dir, 4242);
-        assert!(script.contains("GUI=4242"));
+        assert!(script.contains("4242"));
         assert!(script.contains("sing-box.pid"));
         assert!(script.contains("stop"));
         #[cfg(unix)]
-        assert!(script.contains("Application Support"));
+        {
+            // Single quotes in the path are closed, escaped, and opened again.
+            assert!(script.contains("Application Support/aether client'\\''s tun"));
+            assert!(script.contains("kill -0 \"$GUI\""));
+        }
+        #[cfg(windows)]
+        {
+            // PowerShell keeps a literal path by doubling the single quote.
+            assert!(script.contains("'Application Support/aether client''s tun'"));
+            assert!(script.contains("Get-Process -Id $gui"));
+        }
     }
 
     #[test]
