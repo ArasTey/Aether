@@ -134,6 +134,9 @@ let tun: TunStatus = {
   version: null,
 };
 let tunBusy = false;
+let tunSettle: number | null = null;
+
+const SYSTEM_STOP_NOTE = "Turning system traffic off with the tunnel.";
 let previewTimer = 0;
 let toastTimer = 0;
 
@@ -495,6 +498,22 @@ function clearTunNote(): void {
   node.textContent = "";
 }
 
+function clearSystemStopNote(): void {
+  const node = el<HTMLParagraphElement>("#tun-note");
+  if (!node.hidden && node.textContent === SYSTEM_STOP_NOTE) clearTunNote();
+}
+
+function settleTun(attempt = 0): void {
+  if (tunSettle !== null) window.clearTimeout(tunSettle);
+  tunSettle = window.setTimeout(() => {
+    tunSettle = null;
+    void (async () => {
+      await refreshTun();
+      if (tun.active && attempt < 12) settleTun(attempt + 1);
+    })();
+  }, 900);
+}
+
 function paintTun(): void {
   const box = el<HTMLInputElement>("#tun");
   const word = el<HTMLElement>("#tun-word");
@@ -519,6 +538,7 @@ async function refreshTun(): Promise<void> {
   try {
     tun = await invoke<TunStatus>("tun_status");
     paintTun();
+    if (!tun.active) clearSystemStopNote();
   } catch (error) {
     tunNote(String(error), "error");
   }
@@ -561,9 +581,11 @@ function renderState(state: TunnelState): void {
   el<HTMLButtonElement>("#check").disabled = !["starting", "connected"].includes(phase);
   paintTun();
 
-  // The backend takes system routing down with the tunnel; read that back once it settles.
+  // The backend takes system routing down with the tunnel. The bridge needs a moment to
+  // restore the routes, so read the state back until it reports off.
   if (!running && tun.active) {
-    window.setTimeout(() => void refreshTun(), 1200);
+    tunNote(SYSTEM_STOP_NOTE);
+    settleTun();
   }
 }
 

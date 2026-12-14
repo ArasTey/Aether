@@ -661,6 +661,7 @@ async fn ensure_installed(app: &AppHandle, dir: &Path) -> Result<PathBuf, String
     fs::copy(&found, &installed)
         .map_err(|error| format!("Could not install {}: {error}", installed.display()))?;
     make_executable(&installed)?;
+    copy_auxiliary_dlls(&found, dir)?;
     let _ = fs::remove_file(&archive);
     let _ = fs::remove_dir_all(&unpack);
 
@@ -683,6 +684,31 @@ async fn ensure_installed(app: &AppHandle, dir: &Path) -> Result<PathBuf, String
         );
     }
     Ok(installed)
+}
+
+/// Windows builds load libcronet.dll from beside the executable. The tar builds ship none,
+/// so this is a no-op there.
+fn copy_auxiliary_dlls(found: &Path, dir: &Path) -> Result<(), String> {
+    let Some(parent) = found.parent() else {
+        return Ok(());
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dll = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("dll"));
+        if !path.is_file() || !is_dll {
+            continue;
+        }
+        let target = dir.join(entry.file_name());
+        fs::copy(&path, &target)
+            .map_err(|error| format!("Could not install {}: {error}", target.display()))?;
+    }
+    Ok(())
 }
 
 fn extract(archive: &Path, into: &Path) -> Result<(), String> {
@@ -1032,6 +1058,25 @@ mod tests {
 
     fn socks() -> SocketAddr {
         "127.0.0.1:1819".parse().unwrap()
+    }
+
+    #[test]
+    fn windows_libraries_travel_with_the_bridge() {
+        let root = std::env::temp_dir().join(format!("aether-tun-dll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let unpack = root.join("unpack").join("sing-box-1.14.9-windows-amd64");
+        fs::create_dir_all(&unpack).unwrap();
+        fs::write(unpack.join("sing-box.exe"), b"exe").unwrap();
+        fs::write(unpack.join("libcronet.dll"), b"dll").unwrap();
+        fs::write(unpack.join("LICENSE"), b"license").unwrap();
+        let target = root.join("bin");
+        fs::create_dir_all(&target).unwrap();
+
+        copy_auxiliary_dlls(&unpack.join("sing-box.exe"), &target).unwrap();
+
+        assert!(target.join("libcronet.dll").is_file());
+        assert!(!target.join("LICENSE").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

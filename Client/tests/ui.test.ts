@@ -19,6 +19,8 @@ const schema: { groups: { id: string; title: string }[]; fields: Field[] } = JSO
 
 const invoked: { command: string; args: unknown }[] = [];
 const listeners = new Map<string, (event: { payload: unknown }) => void>();
+// The backend takes system routing down with the tunnel, so the mock has to as well.
+const tunState = { on: false };
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -31,12 +33,15 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "tun_status":
         return {
           supported: true,
-          installed: false,
-          active: false,
-          detail: "Off. Turning this on installs the bridge once, then asks for your password.",
-          version: null,
+          installed: tunState.on,
+          active: tunState.on,
+          detail: tunState.on
+            ? "Every app uses the tunnel."
+            : "Off. Turning this on installs the bridge once, then asks for your password.",
+          version: tunState.on ? "sing-box version 1.14.9" : null,
         };
       case "start_system_route":
+        tunState.on = true;
         return {
           supported: true,
           installed: true,
@@ -45,6 +50,7 @@ vi.mock("@tauri-apps/api/core", () => ({
           version: "sing-box version 1.14.9",
         };
       case "stop_system_route":
+        tunState.on = false;
         return {
           supported: true,
           installed: true,
@@ -100,6 +106,7 @@ describe("the interface", () => {
   beforeEach(() => {
     invoked.length = 0;
     listeners.clear();
+    tunState.on = false;
     localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.body.innerHTML = "";
@@ -263,6 +270,38 @@ describe("the interface", () => {
       expect(box.checked).toBe(true);
       expect(document.getElementById("tun-word")!.textContent).toBe("On");
     });
+  });
+
+  test("stopping the tunnel takes system traffic down with it", async () => {
+    await boot();
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    const box = document.getElementById("tun") as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(box.checked).toBe(true);
+      expect(document.getElementById("tun-word")!.textContent).toBe("On");
+    });
+
+    // The engine exits, so the backend writes the stop file and the bridge restores the routes.
+    tunState.on = false;
+    listeners.get("tunnel-state")!({
+      payload: { phase: "stopped", detail: "Stopped.", since: 2 },
+    });
+    const note = document.getElementById("tun-note") as HTMLParagraphElement;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe("Turning system traffic off with the tunnel.");
+
+    await vi.waitFor(
+      () => {
+        expect(box.checked).toBe(false);
+        expect(document.getElementById("tun-word")!.textContent).toBe("Off");
+        expect(note.hidden).toBe(true);
+      },
+      { timeout: 4000 },
+    );
   });
 
   test("the empty log notice returns after clearing", async () => {
