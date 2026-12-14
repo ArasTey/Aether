@@ -1095,16 +1095,17 @@ mod tests {
         assert!(script.contains("4242"));
         assert!(script.contains("sing-box.pid"));
         assert!(script.contains("stop"));
+        // Only the quoting is platform-specific; the separators depend on the host.
         #[cfg(unix)]
         {
-            // Single quotes in the path are closed, escaped, and opened again.
-            assert!(script.contains("Application Support/aether client'\\''s tun"));
+            // A single quote in the path is closed, escaped, and opened again.
+            assert!(script.contains("client'\\''s tun"));
             assert!(script.contains("kill -0 \"$GUI\""));
         }
         #[cfg(windows)]
         {
             // PowerShell keeps a literal path by doubling the single quote.
-            assert!(script.contains("'Application Support/aether client''s tun'"));
+            assert!(script.contains("client''s tun"));
             assert!(script.contains("Get-Process -Id $gui"));
         }
     }
