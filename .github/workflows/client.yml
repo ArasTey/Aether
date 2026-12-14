@@ -246,7 +246,8 @@ jobs:
         # Tauri's Android template leaves a release build unsigned, and Android refuses
         # to install one. Sign with the project key from repository secrets so every
         # release keeps the same certificate and installs over the previous version.
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        # The secrets context is not available in a step `if`, so the presence check
+        # happens in the script; tagged releases require it in the step above.
         working-directory: Client
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -255,6 +256,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "No Android signing key configured; leaving the APKs unsigned"
+            exit 0
+          fi
           keystore="$RUNNER_TEMP/aether-release.jks"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
           tools="$ANDROID_SDK_ROOT/build-tools/36.0.0"
