@@ -168,11 +168,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # v4 ships cmdline-tools 22.0. The older v3 default (16.0) cannot see
-      # platforms;android-37, which the Tauri 2.13 template compiles against.
+      # v4 ships a newer cmdline-tools than v3's 16.0, which the SDK repository
+      # needs to resolve the current packages.
       - uses: android-actions/setup-android@v4
         with:
-          packages: "platforms;android-37 build-tools;36.0.0 ndk;27.3.13750724"
+          packages: "platforms;android-36 build-tools;36.0.0 ndk;27.3.13750724"
 
       - uses: actions/setup-node@v4
         with:
@@ -203,6 +203,17 @@ jobs:
       - name: Apply the Aether overlay
         working-directory: Client
         run: bash android/prepare.sh
+
+      - name: Compile against the published SDK
+        working-directory: Client
+        # The Tauri 2.13 template hardcodes compileSdk/targetSdk 37, but the SDK
+        # repository the hosted runners fetch only publishes 36. The overlay uses
+        # no API above 34, so 36 is enough to build the APKs.
+        run: |
+          sed -i \
+            -e 's/compileSdk = 37/compileSdk = 36/' \
+            -e 's/targetSdk = 37/targetSdk = 36/' \
+            src-tauri/gen/android/app/build.gradle.kts
 
       - name: Build the APKs
         working-directory: Client
