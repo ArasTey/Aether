@@ -1,0 +1,421 @@
+#![cfg_attr(mobile, tauri::mobile_entry_point)]
+#![allow(clippy::needless_return)]
+
+mod binary;
+mod fields;
+mod tunnel;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use fields::Settings;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Schema {
+    groups: &'static [fields::Group],
+    fields: &'static [fields::Field],
+}
+
+pub fn field_groups() -> &'static [fields::Group] {
+    fields::GROUPS
+}
+
+pub fn field_list() -> &'static [fields::Field] {
+    fields::FIELDS
+}
+
+/// The environment a first run would build, for the command-line helper and tests.
+pub fn field_env(overrides: &Settings) -> Result<Vec<(String, String)>, String> {
+    let mut settings = fields::defaults();
+    settings.extend(overrides.clone());
+    fields::env_vars(&settings)
+}
+
+#[tauri::command]
+fn field_schema() -> Schema {
+    Schema {
+        groups: fields::GROUPS,
+        fields: fields::FIELDS,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppPaths {
+    data_dir: String,
+    bin_dir: String,
+    platform: String,
+    arch: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    program: String,
+    env: Vec<String>,
+    cwd: String,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyTest {
+    ok: bool,
+    warp: Option<String>,
+    loc: Option<String>,
+    ip: Option<String>,
+    colo: Option<String>,
+    elapsed_ms: u128,
+    detail: String,
+    raw: String,
+}
+
+#[tauri::command]
+fn start_tunnel(
+    app: AppHandle,
+    settings: Settings,
+    binary_path: Option<String>,
+) -> Result<(), String> {
+    tunnel::start(&app, &settings, binary_path.as_deref())
+}
+
+#[tauri::command]
+fn stop_tunnel(app: AppHandle) -> Result<(), String> {
+    tunnel::stop(&app)
+}
+
+#[tauri::command]
+fn tunnel_status(app: AppHandle) -> tunnel::Status {
+    tunnel::status(&app)
+}
+
+#[tauri::command]
+fn binary_status(app: AppHandle, binary_path: Option<String>) -> binary::BinaryInfo {
+    binary::info(&app, binary_path.as_deref())
+}
+
+#[tauri::command]
+async fn download_binary(app: AppHandle) -> Result<binary::BinaryInfo, String> {
+    binary::download(&app).await
+}
+
+#[tauri::command]
+async fn release_info() -> Result<binary::ReleaseInfo, String> {
+    binary::release_info().await
+}
+
+#[tauri::command]
+fn app_paths(app: AppHandle) -> Result<AppPaths, String> {
+    Ok(AppPaths {
+        data_dir: binary::data_dir(&app)?.display().to_string(),
+        bin_dir: binary::bin_dir(&app)?.display().to_string(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+    })
+}
+
+#[tauri::command]
+fn open_data_dir(app: AppHandle) -> Result<String, String> {
+    let dir = binary::data_dir(&app)?;
+    open_path(&dir)?;
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+fn open_project() -> Result<(), String> {
+    open_url("https://github.com/CluvexStudio/Aether")
+}
+
+#[tauri::command]
+fn preview_command(app: AppHandle, settings: Settings, binary_path: Option<String>) -> Preview {
+    let program = binary::resolve(&app, binary_path.as_deref())
+        .map(|resolved| resolved.path.display().to_string())
+        .unwrap_or_else(|| "aether".to_string());
+    let cwd = binary::data_dir(&app)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| String::new());
+
+    match fields::env_vars(&settings) {
+        Ok(vars) => Preview {
+            program,
+            env: vars
+                .into_iter()
+                .map(|(key, value)| {
+                    let secret = fields::FIELDS.iter().any(|field| {
+                        field.kind == fields::Kind::Secret && field.envs.contains(&key.as_str())
+                    });
+                    if secret {
+                        format!("{key}=••••••")
+                    } else {
+                        format!("{key}={value}")
+                    }
+                })
+                .collect(),
+            cwd,
+            error: None,
+        },
+        Err(error) => Preview {
+            program,
+            env: Vec::new(),
+            cwd,
+            error: Some(error),
+        },
+    }
+}
+
+#[tauri::command]
+async fn register_identities(
+    app: AppHandle,
+    settings: Settings,
+    binary_path: Option<String>,
+    which: String,
+) -> Result<String, String> {
+    if tunnel::is_running(&app) {
+        return Err("Stop the tunnel before registering identities.".into());
+    }
+    match which.as_str() {
+        "masque" | "wg" | "gool" | "gool-classic" | "mim" | "all" => {}
+        other => return Err(format!("Unknown identity set '{other}'.")),
+    }
+
+    let resolved = binary::resolve(&app, binary_path.as_deref()).ok_or_else(|| {
+        "The engine is not installed. Download it on the Setup view first.".to_string()
+    })?;
+    let mut settings = settings;
+    settings.insert("register".into(), which);
+    let env = fields::env_vars(&settings)?;
+    let cwd = binary::data_dir(&app)?;
+
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        let mut command = Command::new(&resolved.path);
+        command.current_dir(&cwd).stdin(Stdio::null());
+        for (key, _) in std::env::vars_os() {
+            let key_text = key.to_string_lossy();
+            if key_text.starts_with("AETHER_") || key_text == "RUST_LOG" {
+                command.env_remove(&key);
+            }
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let result = command
+            .output()
+            .map_err(|error| format!("Could not run Aether: {error}"))?;
+        let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&result.stderr));
+        if result.status.success() {
+            Ok(text)
+        } else {
+            Err(format!("Registration failed.\n{text}"))
+        }
+    })
+    .await
+    .map_err(|error| format!("The registration task failed: {error}"))??;
+
+    for line in output.lines() {
+        let _ = app.emit(
+            "tunnel-log",
+            serde_json::json!({
+                "stream": "stdout",
+                "line": line,
+                "ts": now_ms(),
+            }),
+        );
+    }
+
+    Ok(output)
+}
+
+#[tauri::command]
+async fn test_proxy(socks: String) -> Result<ProxyTest, String> {
+    let addr: SocketAddr = socks
+        .trim()
+        .parse()
+        .map_err(|_| "The proxy address must look like 127.0.0.1:1819.".to_string())?;
+    let addr = loopback_target(addr);
+
+    let proxy = reqwest::Proxy::all(format!("socks5h://{addr}"))
+        .map_err(|error| format!("Could not use {addr} as a proxy: {error}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(25))
+        .user_agent(format!(
+            "Aether - Client/{} (+https://github.com/CluvexStudio/Aether)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|error| format!("Could not build the test client: {error}"))?;
+
+    let started = Instant::now();
+    let response = match client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(ProxyTest {
+                ok: false,
+                warp: None,
+                loc: None,
+                ip: None,
+                colo: None,
+                elapsed_ms: started.elapsed().as_millis(),
+                detail: format!("Could not reach Cloudflare through the proxy: {error}"),
+                raw: String::new(),
+            });
+        }
+    };
+
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .map(|value| value.trim().to_string())
+    };
+    let warp = field("warp");
+    let loc = field("loc");
+    let ip = field("ip");
+    let colo = field("colo");
+
+    let ok = status.is_success() && warp.as_deref() == Some("on");
+    let detail = if ok {
+        "The tunnel carried a real request; WARP is on.".to_string()
+    } else if !status.is_success() {
+        format!("Cloudflare answered HTTP {status} through the proxy.")
+    } else {
+        "The request went through, but WARP is not on. The proxy may belong to another tool, or \
+         the tunnel is still starting."
+            .to_string()
+    };
+
+    Ok(ProxyTest {
+        ok,
+        warp,
+        loc,
+        ip,
+        colo,
+        elapsed_ms: started.elapsed().as_millis(),
+        detail,
+        raw: text,
+    })
+}
+
+fn loopback_target(addr: SocketAddr) -> SocketAddr {
+    if !addr.ip().is_unspecified() {
+        return addr;
+    }
+    match addr {
+        SocketAddr::V4(value) => SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            value.port(),
+        ),
+        SocketAddr::V6(value) => SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            value.port(),
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_path(path: &Path) -> Result<(), String> {
+    Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
+}
+
+#[cfg(windows)]
+fn open_path(path: &Path) -> Result<(), String> {
+    Command::new("explorer")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_path(path: &Path) -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
+}
+
+#[cfg(target_os = "macos")]
+fn open_url(url: &str) -> Result<(), String> {
+    Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {url}: {error}"))
+}
+
+#[cfg(windows)]
+fn open_url(url: &str) -> Result<(), String> {
+    Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {url}: {error}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_url(url: &str) -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open {url}: {error}"))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(tunnel::AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            field_schema,
+            start_tunnel,
+            stop_tunnel,
+            tunnel_status,
+            binary_status,
+            download_binary,
+            release_info,
+            app_paths,
+            open_data_dir,
+            open_project,
+            preview_command,
+            register_identities,
+            test_proxy,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building the Aether - Client window")
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                tunnel::shutdown(app);
+            }
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::CloseRequested { .. },
+                ..
+            } => {
+                tunnel::shutdown(app);
+                app.exit(0);
+            }
+            _ => {}
+        });
+}

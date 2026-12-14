@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Aether - Client</title>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1 class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Aether</span>
+        <span class="brand-suffix">Client</span>
+      </h1>
+      <p class="topbar-state">
+        <span class="lamp" id="lamp" data-state="idle" aria-hidden="true"></span>
+        <span id="state-word">Idle</span>
+      </p>
+      <div class="topbar-tools">
+        <button class="btn btn-quiet" id="theme" type="button">Dark</button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <nav class="rail" aria-label="Sections">
+        <ol class="rail-list" id="rail"></ol>
+        <p class="rail-note" id="engine-line">Engine: checking</p>
+      </nav>
+
+      <main class="work" id="views">
+        <section class="view" id="view-run" aria-labelledby="h-run">
+          <div class="view-head">
+            <h2 id="h-run">Tunnel</h2>
+            <p class="lede" id="run-detail">Nothing is proxied yet.</p>
+          </div>
+
+          <div class="strip" id="strip" data-state="idle" aria-hidden="true"></div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="start" type="button">Start tunnel</button>
+            <button class="btn" id="stop" type="button" disabled>Stop</button>
+            <button class="btn" id="check" type="button" disabled>Check route</button>
+          </div>
+
+          <p class="inline-note" id="action-note" role="status" hidden></p>
+
+          <dl class="readout">
+            <div class="readout-item">
+              <dt>Proxy</dt>
+              <dd>
+                <code id="proxy">127.0.0.1:1819</code>
+                <button class="link" id="copy" type="button">Copy</button>
+              </dd>
+            </div>
+            <div class="readout-item">
+              <dt>Down</dt>
+              <dd id="down">0 B</dd>
+            </div>
+            <div class="readout-item">
+              <dt>Up</dt>
+              <dd id="up">0 B</dd>
+            </div>
+            <div class="readout-item">
+              <dt>Uptime</dt>
+              <dd id="uptime">00:00:00</dd>
+            </div>
+            <div class="readout-item">
+              <dt>Exit</dt>
+              <dd id="exit">not measured</dd>
+            </div>
+          </dl>
+
+          <section class="console-block" aria-labelledby="h-log">
+            <div class="console-head">
+              <h3 id="h-log">Activity</h3>
+              <div class="console-tools">
+                <label class="inline-check" for="follow">
+                  <input type="checkbox" id="follow" checked />
+                  Follow
+                </label>
+                <button class="link" id="clear-log" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="console" id="log" role="log" aria-live="off"></div>
+            <p class="empty-state" id="log-empty">
+              No activity yet. Start the tunnel and the engine's lines appear here.
+            </p>
+          </section>
+        </section>
+
+        <section class="view" id="view-engine" aria-labelledby="h-engine" hidden>
+          <div class="view-head">
+            <h2 id="h-engine">Engine</h2>
+            <p class="lede">
+              Aether - Client runs the official Aether build. Download it once, or point to a build you
+              made yourself.
+            </p>
+          </div>
+
+          <dl class="readout readout-wide">
+            <div class="readout-item">
+              <dt>Build</dt>
+              <dd id="engine-version">checking</dd>
+            </div>
+            <div class="readout-item">
+              <dt>Source</dt>
+              <dd id="engine-source">checking</dd>
+            </div>
+            <div class="readout-item readout-item-full">
+              <dt>Path</dt>
+              <dd><code id="engine-path">checking</code></dd>
+            </div>
+          </dl>
+
+          <p class="inline-note" id="engine-note" hidden></p>
+
+          <div class="field">
+            <div class="field-top">
+              <label class="field-label" for="binary-path">Custom engine path</label>
+              <code class="field-flag">optional</code>
+            </div>
+            <div class="field-control">
+              <input
+                id="binary-path"
+                type="text"
+                placeholder="a build you made yourself"
+                spellcheck="false"
+              />
+            </div>
+            <p class="field-help">
+              Empty uses the downloaded build, then AETHER_BIN, then one on PATH.
+            </p>
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="download" type="button">
+              Download latest
+            </button>
+            <button class="btn" id="refresh-engine" type="button">Check again</button>
+            <button class="btn" id="open-data" type="button">Open data folder</button>
+            <button class="btn" id="open-project" type="button">Project page</button>
+          </div>
+
+          <div class="progress" id="progress" hidden>
+            <div class="progress-track"><span id="progress-bar"></span></div>
+            <p class="progress-text" id="progress-text">Waiting</p>
+          </div>
+
+          <section class="block" aria-labelledby="h-register">
+            <h3 id="h-register">Register identities</h3>
+            <p class="block-help">
+              Keys are registered once and reused. Registration needs no scan and no tunnel, and
+              it stops when the tunnel is running.
+            </p>
+            <div class="field">
+              <div class="field-top">
+                <label class="field-label" for="register-set">Identity set</label>
+                <code class="field-flag">--register</code>
+              </div>
+              <div class="field-control">
+                <select id="register-set">
+                  <option value="masque">MASQUE</option>
+                  <option value="wg">WireGuard</option>
+                  <option value="gool">gool</option>
+                  <option value="gool-classic">gool classic</option>
+                  <option value="mim">masque in masque</option>
+                  <option value="all">All five</option>
+                </select>
+                <button class="btn" id="register-run" type="button">Register</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="block" aria-labelledby="h-env">
+            <div class="block-head">
+              <h3 id="h-env">Exact settings</h3>
+              <button class="link" id="copy-env" type="button">Copy</button>
+            </div>
+            <p class="block-help">
+              This is what the engine receives. Nothing is added on the command line.
+            </p>
+            <pre class="env" id="env-preview" tabindex="0">Starting</pre>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+  </body>
+</html>

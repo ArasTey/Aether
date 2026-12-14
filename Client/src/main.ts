@@ -1,0 +1,829 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+import "./styles.css";
+
+
+type Kind = "text" | "number" | "toggle" | "select" | "secret";
+
+interface Field {
+  id: string;
+  group: string;
+  kind: Kind;
+  label: string;
+  help: string;
+  default: string;
+  flag: string;
+  envs: string[];
+  options: string[];
+  placeholder: string;
+}
+
+interface Group {
+  id: string;
+  title: string;
+  blurb: string;
+}
+
+interface Schema {
+  groups: Group[];
+  fields: Field[];
+}
+
+interface TunnelState {
+  phase: string;
+  detail: string;
+  since: number;
+}
+
+interface StatsEvent {
+  up: string;
+  down: string;
+  uptime: string;
+  uptimeSecs: number;
+  upBytes: number;
+  downBytes: number;
+}
+
+interface LogEvent {
+  stream: string;
+  line: string;
+  ts: number;
+}
+
+interface BinaryInfo {
+  found: boolean;
+  path: string;
+  version: string | null;
+  source: string;
+  note: string | null;
+}
+
+interface Preview {
+  program: string;
+  env: string[];
+  cwd: string;
+  error: string | null;
+}
+
+interface ProxyTest {
+  ok: boolean;
+  warp: string | null;
+  loc: string | null;
+  ip: string | null;
+  colo: string | null;
+  elapsedMs: number;
+  detail: string;
+}
+
+interface DownloadProgress {
+  phase: string;
+  downloaded: number;
+  total: number;
+}
+
+type Values = Record<string, string>;
+
+
+const SETTINGS_KEY = "aetherclient.settings.v1";
+const THEME_KEY = "aetherclient.theme";
+const BINARY_KEY = "aetherclient.binary";
+
+// Fields that appear in a group's first screen. Everything else in that group is a
+// tuning option and sits behind one disclosure, so the common case stays short.
+const CORE: Record<string, string[]> = {
+  connect: ["bind", "ip", "stats", "quick_reconnect", "exit_loc"],
+  protocol: ["protocol", "transport", "peer"],
+  scan: ["scan", "noize"],
+  masque: ["opener", "masque_sni", "handshake_via"],
+  tls: ["ech", "tls_verify", "insecure"],
+  tor: ["tor", "tor_bind"],
+  psiphon: ["psiphon", "psiphon_mode"],
+  routing: ["route_block", "route_direct"],
+  zerotrust: ["team", "gateway"],
+  identity: ["config", "api_host"],
+  advanced: ["perf", "log_level"],
+};
+
+// Rendered by a purpose-built control elsewhere (the Engine view owns registration).
+const SKIP = new Set(["register"]);
+
+
+let schema: Schema = { groups: [], fields: [] };
+let values: Values = {};
+let binaryPath = localStorage.getItem(BINARY_KEY) ?? "";
+let phase = "stopped";
+let scanning = false;
+let previewTimer = 0;
+let toastTimer = 0;
+
+const el = <T extends HTMLElement>(selector: string): T =>
+  document.querySelector(selector) as T;
+
+
+function fieldById(id: string): Field | undefined {
+  return schema.fields.find((field) => field.id === id);
+}
+
+function formatBytes(bytes: number): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit + 1 < units.length) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${bytes} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+function clampPort(raw: string): string {
+  return raw.replace(/[^\d:.[\]]/g, "");
+}
+
+function toast(message: string): void {
+  const node = el<HTMLDivElement>("#toast");
+  node.textContent = message;
+  node.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    node.hidden = true;
+  }, 3600);
+}
+
+function note(message: string, tone: "info" | "error" = "info"): void {
+  const node = el<HTMLParagraphElement>("#action-note");
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearNote(): void {
+  const node = el<HTMLParagraphElement>("#action-note");
+  node.hidden = true;
+  node.textContent = "";
+}
+
+
+// Only values that differ from the registry default are written, and secrets never are:
+// a service token does not survive a restart by accident.
+function persist(): void {
+  const saved: Values = {};
+  for (const field of schema.fields) {
+    if (field.kind === "secret") continue;
+    const value = values[field.id] ?? "";
+    if (value !== field.default) saved[field.id] = value;
+  }
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
+}
+
+function applyDefaults(fields: Field[], parsed: Values): void {
+  values = {};
+  for (const field of fields) {
+    values[field.id] = parsed[field.id] ?? field.default;
+  }
+}
+
+
+function applyTheme(): void {
+  const stored = localStorage.getItem(THEME_KEY);
+  const dark =
+    stored === "dark" ||
+    (stored === null && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  el<HTMLButtonElement>("#theme").textContent = dark ? "Light" : "Dark";
+  el<HTMLButtonElement>("#theme").setAttribute(
+    "aria-label",
+    dark ? "Switch to the light theme" : "Switch to the dark theme",
+  );
+}
+
+function initTheme(): void {
+  applyTheme();
+  el<HTMLButtonElement>("#theme").addEventListener("click", () => {
+    const dark = document.documentElement.dataset.theme === "dark";
+    localStorage.setItem(THEME_KEY, dark ? "light" : "dark");
+    applyTheme();
+  });
+}
+
+
+function buildRail(): void {
+  const list = el<HTMLOListElement>("#rail");
+  list.replaceChildren();
+
+  const entries: { href: string; label: string }[] = [
+    { href: "#view-run", label: "Tunnel" },
+    ...schema.groups.map((group) => ({
+      href: `#view-${group.id}`,
+      label: group.title,
+    })),
+    { href: "#view-engine", label: "Engine" },
+  ];
+
+  entries.forEach((entry, index) => {
+    const item = document.createElement("li");
+    const link = document.createElement("a");
+    link.className = "rail-link";
+    link.href = entry.href;
+    link.innerHTML = `<span class="rail-num">${String(index + 1).padStart(2, "0")}</span><span>${entry.label}</span>`;
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      show(entry.href.slice(1));
+    });
+    item.append(link);
+    list.append(item);
+  });
+}
+
+function show(id: string): void {
+  const views = document.querySelectorAll<HTMLElement>(".view");
+  let matched = false;
+  views.forEach((view) => {
+    const active = view.id === id;
+    view.hidden = !active;
+    matched = matched || active;
+  });
+  if (!matched) {
+    show("view-run");
+    return;
+  }
+
+  document.querySelectorAll<HTMLAnchorElement>(".rail-link").forEach((link) => {
+    link.setAttribute("aria-current", String(link.getAttribute("href") === `#${id}`));
+  });
+
+  if (location.hash !== `#${id}`) {
+    history.replaceState(null, "", `#${id}`);
+  }
+
+  if (id === "view-engine") {
+    void refreshEngine();
+    void updatePreview();
+  }
+}
+
+
+function buildViews(): void {
+  const container = el<HTMLElement>("#views");
+  document.querySelectorAll<HTMLElement>(".view[data-generated]").forEach((node) => node.remove());
+
+  for (const group of schema.groups) {
+    const section = document.createElement("section");
+    section.className = "view";
+    section.id = `view-${group.id}`;
+    section.dataset.generated = "true";
+    section.hidden = true;
+    section.setAttribute("aria-labelledby", `h-${group.id}`);
+
+    const head = document.createElement("div");
+    head.className = "view-head";
+    const title = document.createElement("h2");
+    title.id = `h-${group.id}`;
+    title.textContent = group.title;
+    const blurb = document.createElement("p");
+    blurb.className = "lede";
+    blurb.textContent = group.blurb;
+    head.append(title, blurb);
+    section.append(head);
+
+    const fields = schema.fields.filter(
+      (field) => field.group === group.id && !SKIP.has(field.id),
+    );
+    const coreIds = new Set(CORE[group.id] ?? []);
+    const core = fields.filter((field) => coreIds.has(field.id));
+    const rest = fields.filter((field) => !coreIds.has(field.id));
+
+    for (const field of core) section.append(renderField(field));
+
+    if (rest.length) {
+      const more = document.createElement("details");
+      more.className = "more";
+      const summary = document.createElement("summary");
+      summary.textContent = `Show ${rest.length} more option${rest.length === 1 ? "" : "s"}`;
+      more.append(summary);
+      for (const field of rest) more.append(renderField(field));
+      section.append(more);
+    }
+
+    if (!core.length && !rest.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent = "Nothing here yet.";
+      section.append(empty);
+    }
+
+    container.append(section);
+  }
+}
+
+function renderField(field: Field): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "field";
+  if (field.kind === "toggle") row.classList.add("field-toggle");
+  if (field.kind === "number") row.classList.add("field-narrow");
+
+  const top = document.createElement("div");
+  top.className = "field-top";
+
+  const label = document.createElement("label");
+  label.className = "field-label";
+  label.htmlFor = `f-${field.id}`;
+  label.textContent = field.label;
+
+  const mark = document.createElement("code");
+  mark.className = "field-flag";
+  mark.textContent = [field.flag, field.envs[0]].filter(Boolean).join("  ");
+
+  const control = document.createElement("div");
+  control.className = "field-control";
+
+  const help = document.createElement("p");
+  help.className = "field-help";
+  help.id = `help-${field.id}`;
+  help.textContent = field.help;
+
+  control.append(...buildControl(field, label));
+
+  top.append(label, mark);
+  row.append(top, control, help);
+  return row;
+}
+
+function buildControl(field: Field, label: HTMLLabelElement): HTMLElement[] {
+  const value = values[field.id] ?? field.default;
+
+  if (field.kind === "toggle") {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.id = `f-${field.id}`;
+    box.checked = ["1", "true", "on", "yes"].includes(value.toLowerCase());
+    const word = document.createElement("label");
+    word.className = "switch-word";
+    word.htmlFor = box.id;
+    word.textContent = box.checked ? "On" : "Off";
+    box.addEventListener("change", () => {
+      values[field.id] = box.checked ? "1" : "0";
+      word.textContent = box.checked ? "On" : "Off";
+      onChange(field.id);
+    });
+    label.htmlFor = box.id;
+    return [box, word];
+  }
+
+  if (field.kind === "select") {
+    const select = document.createElement("select");
+    select.id = `f-${field.id}`;
+    if (!field.default) {
+      select.append(new Option("Engine default", ""));
+    }
+    for (const option of field.options) {
+      select.append(new Option(option, option));
+    }
+    select.value = value;
+    select.addEventListener("change", () => {
+      values[field.id] = select.value;
+      onChange(field.id);
+    });
+    label.htmlFor = select.id;
+    return [select];
+  }
+
+  const input = document.createElement("input");
+  input.id = `f-${field.id}`;
+  input.type = field.kind === "secret" ? "password" : field.kind === "number" ? "number" : "text";
+  input.value = value;
+  input.placeholder = field.placeholder;
+  input.spellcheck = false;
+  input.autocomplete = field.kind === "secret" ? "off" : "off";
+  if (field.kind === "number") {
+    input.min = "0";
+    input.inputMode = "numeric";
+  }
+  input.addEventListener("input", () => {
+    values[field.id] = field.id === "bind" || field.id === "http_proxy" ? clampPort(input.value) : input.value;
+    onChange(field.id);
+  });
+  label.htmlFor = input.id;
+
+  if (field.kind === "secret") {
+    const reveal = document.createElement("button");
+    reveal.type = "button";
+    reveal.className = "btn btn-quiet";
+    reveal.textContent = "Show";
+    reveal.setAttribute("aria-pressed", "false");
+    reveal.addEventListener("click", () => {
+      const shown = input.type === "text";
+      input.type = shown ? "password" : "text";
+      reveal.textContent = shown ? "Show" : "Hide";
+      reveal.setAttribute("aria-pressed", String(!shown));
+    });
+    return [input, reveal];
+  }
+
+  return [input];
+}
+
+function onChange(id: string): void {
+  persist();
+  if (id === "bind") refreshProxy();
+  schedulePreview();
+}
+
+
+function schedulePreview(): void {
+  window.clearTimeout(previewTimer);
+  previewTimer = window.setTimeout(() => void updatePreview(), 280);
+}
+
+async function updatePreview(): Promise<void> {
+  const node = el<HTMLPreElement>("#env-preview");
+  try {
+    const preview = await invoke<Preview>("preview_command", {
+      settings: values,
+      binaryPath: binaryPath || null,
+    });
+    if (preview.error) {
+      node.textContent = `Cannot run these settings:\n${preview.error}`;
+      return;
+    }
+    const lines = preview.env.length
+      ? preview.env
+      : ["Every option is at its engine default."];
+    node.textContent = [`# ${preview.program}`, ...lines].join("\n");
+  } catch (error) {
+    node.textContent = String(error);
+  }
+}
+
+
+function refreshProxy(): void {
+  const bind = values.bind || "127.0.0.1:1819";
+  el<HTMLElement>("#proxy").textContent = bind;
+}
+
+
+function renderState(state: TunnelState): void {
+  phase = state.phase;
+  scanning = false;
+  paintState(state.detail);
+
+  const running = !["stopped", "error"].includes(phase);
+  el<HTMLButtonElement>("#start").disabled = running;
+  el<HTMLButtonElement>("#stop").disabled = !running;
+  el<HTMLButtonElement>("#check").disabled = !["starting", "connected"].includes(phase);
+}
+
+function paintState(detail?: string): void {
+  const word = el<HTMLElement>("#state-word");
+  const lamp = el<HTMLElement>("#lamp");
+  const strip = el<HTMLElement>("#strip");
+
+  let label = "Idle";
+  let kind = "idle";
+  if (phase === "starting") {
+    label = scanning ? "Scanning" : "Starting";
+    kind = scanning ? "scanning" : "starting";
+  } else if (phase === "connected") {
+    label = "Connected";
+    kind = "connected";
+  } else if (phase === "stopping") {
+    label = "Stopping";
+    kind = "stopping";
+  } else if (phase === "error") {
+    label = "Error";
+    kind = "error";
+  }
+
+  word.textContent = label;
+  lamp.dataset.state = kind;
+  strip.dataset.state = kind;
+
+  if (detail) {
+    el<HTMLElement>("#run-detail").textContent = detail;
+  }
+}
+
+function applyStats(stats: StatsEvent): void {
+  el<HTMLElement>("#down").textContent = stats.down;
+  el<HTMLElement>("#up").textContent = stats.up;
+  el<HTMLElement>("#uptime").textContent = stats.uptime;
+
+}
+
+function addLog(stream: string, line: string, ts: number): void {
+  const log = el<HTMLElement>("#log");
+  const row = document.createElement("div");
+  row.className = "console-line";
+
+  const tone = /\[-\]|\berror\b/i.test(line) ? "error" : /\[\+\]/.test(line) ? "system" : stream;
+  row.dataset.stream = tone;
+
+  const time = document.createElement("time");
+  const date = new Date(ts);
+  time.dateTime = date.toISOString();
+  time.textContent = date.toLocaleTimeString([], { hour12: false });
+
+  const body = document.createElement("span");
+  body.textContent = line;
+
+  row.append(time, body);
+  log.append(row);
+  el<HTMLElement>("#log-empty").hidden = log.childElementCount > 0;
+
+  if (phase === "starting" && /scan mode=|hunting for|scanning/i.test(line)) {
+    scanning = true;
+    paintState();
+  }
+
+  if (el<HTMLInputElement>("#follow").checked) {
+    log.scrollTop = log.scrollHeight;
+  }
+
+  while (log.childElementCount > 1200) {
+    log.firstElementChild?.remove();
+  }
+}
+
+
+async function refreshEngine(): Promise<void> {
+  const version = el<HTMLElement>("#engine-version");
+  const source = el<HTMLElement>("#engine-source");
+  const path = el<HTMLElement>("#engine-path");
+  const noteNode = el<HTMLParagraphElement>("#engine-note");
+
+  version.textContent = "checking";
+  source.textContent = "checking";
+  path.textContent = "checking";
+  noteNode.hidden = true;
+
+  try {
+    const info = await invoke<BinaryInfo>("binary_status", {
+      binaryPath: binaryPath || null,
+    });
+    version.textContent = info.found ? info.version ?? "found, no version reported" : "not installed";
+    source.textContent = info.source;
+    path.textContent = info.path || "none";
+    el<HTMLElement>("#engine-line").textContent = info.found
+      ? `Engine ${info.version ?? ""} ready`.trim()
+      : "Engine not installed";
+    if (info.note) {
+      noteNode.textContent = info.note;
+      noteNode.dataset.tone = info.found ? "info" : "error";
+      noteNode.hidden = false;
+    }
+  } catch (error) {
+    version.textContent = "unknown";
+    source.textContent = "unknown";
+    path.textContent = "unknown";
+    noteNode.textContent = String(error);
+    noteNode.dataset.tone = "error";
+    noteNode.hidden = false;
+    el<HTMLElement>("#engine-line").textContent = "Engine check failed";
+  }
+}
+
+function applyDownload(progress: DownloadProgress): void {
+  const wrap = el<HTMLDivElement>("#progress");
+  const bar = el<HTMLElement>("#progress-bar");
+  const text = el<HTMLParagraphElement>("#progress-text");
+  wrap.hidden = false;
+  const percent =
+    progress.total > 0 ? Math.min(100, (progress.downloaded / progress.total) * 100) : 0;
+  bar.style.width = `${percent}%`;
+  const phaseWord =
+    progress.phase === "checksum" ? "Verifying" : progress.phase === "extracting" ? "Installing" : progress.phase === "done" ? "Installed" : "Downloading";
+  text.textContent =
+    progress.phase === "done"
+      ? "The latest build is installed."
+      : `${phaseWord} ${formatBytes(progress.downloaded)} of ${formatBytes(progress.total)}`;
+}
+
+
+function bindActions(): void {
+  el<HTMLButtonElement>("#start").addEventListener("click", () => void start());
+  el<HTMLButtonElement>("#stop").addEventListener("click", () => void stop());
+  el<HTMLButtonElement>("#check").addEventListener("click", () => void check());
+  el<HTMLButtonElement>("#copy").addEventListener("click", () => void copyProxy());
+  el<HTMLButtonElement>("#copy-env").addEventListener("click", () => void copyEnv());
+  el<HTMLButtonElement>("#clear-log").addEventListener("click", () => clearLog());
+  el<HTMLButtonElement>("#download").addEventListener("click", () => void download());
+  el<HTMLButtonElement>("#refresh-engine").addEventListener("click", () => void refreshEngine());
+  el<HTMLButtonElement>("#open-data").addEventListener("click", () => void openData());
+  el<HTMLButtonElement>("#open-project").addEventListener("click", () => void openProject());
+  el<HTMLButtonElement>("#register-run").addEventListener("click", () => void register());
+
+  const binary = el<HTMLInputElement>("#binary-path");
+  binary.value = binaryPath;
+  binary.addEventListener("input", () => {
+    binaryPath = binary.value.trim();
+    localStorage.setItem(BINARY_KEY, binaryPath);
+    schedulePreview();
+  });
+  binary.addEventListener("change", () => void refreshEngine());
+}
+
+async function start(): Promise<void> {
+  clearNote();
+  const button = el<HTMLButtonElement>("#start");
+  button.disabled = true;
+  try {
+    await invoke("start_tunnel", { settings: values, binaryPath: binaryPath || null });
+  } catch (error) {
+    note(String(error), "error");
+    button.disabled = false;
+  }
+}
+
+async function stop(): Promise<void> {
+  clearNote();
+  try {
+    await invoke("stop_tunnel");
+  } catch (error) {
+    note(String(error), "error");
+  }
+}
+
+async function check(): Promise<void> {
+  clearNote();
+  const button = el<HTMLButtonElement>("#check");
+  button.disabled = true;
+  button.textContent = "Checking";
+  try {
+    const result = await invoke<ProxyTest>("test_proxy", {
+      socks: values.bind || "127.0.0.1:1819",
+    });
+    const exit = el<HTMLElement>("#exit");
+    if (result.ok) {
+      exit.textContent = [result.loc, result.colo].filter(Boolean).join(" / ") || "on";
+      note(
+        `A real request came back through the proxy in ${result.elapsedMs} ms. WARP is on${
+          result.loc ? `, exit ${result.loc}` : ""
+        }.`,
+      );
+    } else {
+      exit.textContent = "not measured";
+      note(result.detail, "error");
+    }
+  } catch (error) {
+    note(String(error), "error");
+  } finally {
+    button.textContent = "Check route";
+    button.disabled = !["starting", "connected"].includes(phase);
+  }
+}
+
+async function copyProxy(): Promise<void> {
+  const address = values.bind || "127.0.0.1:1819";
+  try {
+    await navigator.clipboard.writeText(address);
+    toast(`Copied ${address}`);
+  } catch {
+    toast("The clipboard refused. Select the address and copy it by hand.");
+  }
+}
+
+async function copyEnv(): Promise<void> {
+  const text = el<HTMLPreElement>("#env-preview").textContent ?? "";
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copied the engine environment.");
+  } catch {
+    toast("The clipboard refused.");
+  }
+}
+
+function clearLog(): void {
+  el<HTMLElement>("#log").replaceChildren();
+  el<HTMLElement>("#log-empty").hidden = false;
+}
+
+async function download(): Promise<void> {
+  const button = el<HTMLButtonElement>("#download");
+  button.disabled = true;
+  button.textContent = "Downloading";
+  el<HTMLDivElement>("#progress").hidden = false;
+  try {
+    const info = await invoke<BinaryInfo>("download_binary");
+    toast(`Installed ${info.version ?? "the latest build"}.`);
+    await refreshEngine();
+  } catch (error) {
+    note(String(error), "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Download latest";
+  }
+}
+
+async function openData(): Promise<void> {
+  try {
+    await invoke("open_data_dir");
+  } catch (error) {
+    note(String(error), "error");
+  }
+}
+
+async function openProject(): Promise<void> {
+  try {
+    await invoke("open_project");
+  } catch (error) {
+    note(String(error), "error");
+  }
+}
+
+async function register(): Promise<void> {
+  const select = el<HTMLSelectElement>("#register-set");
+  const pick = select.value;
+  if (!pick) {
+    note("Choose which identity set to register.", "error");
+    return;
+  }
+  clearNote();
+  const button = el<HTMLButtonElement>("#register-run");
+  button.disabled = true;
+  button.textContent = "Registering";
+  try {
+    await invoke("register_identities", {
+      settings: values,
+      binaryPath: binaryPath || null,
+      which: pick,
+    });
+    toast("Registration finished.");
+  } catch (error) {
+    note(String(error), "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Register";
+  }
+}
+
+
+async function bindEvents(): Promise<void> {
+  await Promise.all([
+    listen<LogEvent>("tunnel-log", (event) =>
+      addLog(event.payload.stream, event.payload.line, event.payload.ts),
+    ),
+    listen<StatsEvent>("tunnel-stats", (event) => applyStats(event.payload)),
+    listen<TunnelState>("tunnel-state", (event) => renderState(event.payload)),
+    listen<DownloadProgress>("download-progress", (event) =>
+      applyDownload(event.payload),
+    ),
+  ]);
+}
+
+
+async function boot(): Promise<void> {
+  initTheme();
+  buildStrip();
+
+  try {
+    schema = await invoke<Schema>("field_schema");
+  } catch (error) {
+    el<HTMLElement>("#run-detail").textContent = `The settings could not be loaded: ${String(error)}`;
+    return;
+  }
+
+  const stored = localStorage.getItem(SETTINGS_KEY);
+  applyDefaults(schema.fields, stored ? JSON.parse(stored) : {});
+
+  buildRail();
+  buildViews();
+  bindActions();
+  refreshProxy();
+  try {
+    renderState(await invoke<TunnelState>("tunnel_status"));
+  } catch (error) {
+    note(`The engine status could not be read: ${String(error)}`, "error");
+  }
+
+  const engineSelect = el<HTMLSelectElement>("#register-set");
+  const savedRegister = values.register;
+  engineSelect.value =
+    savedRegister && engineSelect.querySelector(`option[value="${savedRegister}"]`)
+      ? savedRegister
+      : "masque";
+
+  show(location.hash.startsWith("#view-") ? location.hash.slice(1) : "view-run");
+
+  await bindEvents().catch((error) => {
+    addLog("system", `Could not subscribe to engine events: ${String(error)}`, Date.now());
+  });
+
+  addLog("system", "Aether - Client is ready.", Date.now());
+  void refreshEngine();
+  void updatePreview();
+}
+
+function buildStrip(): void {
+  const strip = el<HTMLElement>("#strip");
+  for (let index = 0; index < 28; index += 1) {
+    const segment = document.createElement("span");
+    segment.style.setProperty("--i", String(index));
+    strip.append(segment);
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => void boot());
+} else {
+  void boot();
+}

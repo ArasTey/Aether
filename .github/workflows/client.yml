@@ -1,0 +1,127 @@
+name: client
+
+# Builds the desktop client in Client/ for macOS, Windows and Linux.
+#
+# Push a tag such as client-v0.1.0-alpha.1 to publish a prerelease with the
+# installers. Run the workflow manually to get unsigned artifacts instead.
+on:
+  push:
+    tags: ["client-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target universal-apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - platform: ubuntu-22.04
+            args: --bundles deb,appimage
+            targets: ""
+          - platform: windows-latest
+            args: --bundles nsis,msi
+            targets: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS targets
+        if: matrix.targets != ''
+        run: rustup target add ${{ matrix.targets }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: Client/src-tauri
+
+      - name: Install dependencies
+        working-directory: Client
+        run: npm ci
+
+      - name: Build the interface
+        working-directory: Client
+        run: npm run build
+
+      - name: Check parity, contrast and interface
+        working-directory: Client
+        run: npm run check
+
+      - name: Name the release
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: echo "RELEASE_NAME=Aether Client ${GITHUB_REF_NAME#client-}" >> "$GITHUB_ENV"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: Client
+          tagName: ${{ startsWith(github.ref, 'refs/tags/client-v') && github.ref_name || '' }}
+          releaseName: ${{ env.RELEASE_NAME }}
+          releaseBody: |
+            A desktop front end for the Aether engine.
+
+            Download the installer for your platform, open it, then press
+            **Download latest** on the Engine screen to fetch the official
+            `aether` binary. The client itself does not contain the engine.
+
+            The proxy listens on `127.0.0.1:1819` by default and has no
+            authentication. Keep it on loopback unless you know why you need
+            otherwise.
+
+            These builds are unsigned. On macOS, right-click the app and choose
+            Open the first time. On Windows, SmartScreen warns about an unknown
+            publisher.
+          prerelease: true
+          releaseDraft: false
+          uploadUpdaterJson: false
+          uploadPlainBinary: false
+          args: ${{ matrix.args }}
+
+      - name: Keep artifacts for manual runs
+        if: ${{ !startsWith(github.ref, 'refs/tags/client-v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-client-${{ matrix.platform }}
+          if-no-files-found: ignore
+          path: |
+            Client/src-tauri/target/**/release/bundle/**/*.dmg
+            Client/src-tauri/target/**/release/bundle/**/*.app
+            Client/src-tauri/target/**/release/bundle/**/*.msi
+            Client/src-tauri/target/**/release/bundle/**/*.exe
+            Client/src-tauri/target/**/release/bundle/**/*.AppImage
+            Client/src-tauri/target/**/release/bundle/**/*.deb

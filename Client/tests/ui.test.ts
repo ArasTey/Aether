@@ -1,0 +1,210 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+const root = resolve(__dirname, "..");
+
+interface Field {
+  id: string;
+  group: string;
+  kind: string;
+  label: string;
+  options: string[];
+}
+
+const schema: { groups: { id: string; title: string }[]; fields: Field[] } = JSON.parse(
+  readFileSync(resolve(root, "schema.json"), "utf8"),
+);
+
+const invoked: { command: string; args: unknown }[] = [];
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string, args?: unknown) => {
+    invoked.push({ command, args });
+    switch (command) {
+      case "field_schema":
+        return schema;
+      case "tunnel_status":
+        return { phase: "stopped", detail: "Nothing is proxied yet.", since: 0 };
+      case "binary_status":
+        return {
+          found: true,
+          path: "/tmp/aether",
+          version: "2.5.0",
+          source: "downloaded",
+          note: null,
+        };
+      case "preview_command":
+        return {
+          program: "/tmp/aether",
+          env: ["AETHER_SOCKS=127.0.0.1:1819", "AETHER_PROTOCOL=masque"],
+          cwd: "/tmp",
+          error: null,
+        };
+      default:
+        return undefined;
+    }
+  }),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => {}),
+}));
+
+function loadDocument(): void {
+  const html = readFileSync(resolve(root, "index.html"), "utf8");
+  const body = html.match(/<body>([\s\S]*)<\/body>/)?.[1] ?? "";
+  document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/g, "");
+}
+
+async function boot(): Promise<void> {
+  await import("../src/main.ts");
+  await vi.waitFor(() => {
+    expect(document.querySelectorAll(".rail-link").length).toBeGreaterThan(0);
+  });
+  await vi.waitFor(() => {
+    expect(document.querySelectorAll(".field").length).toBeGreaterThan(0);
+  });
+}
+
+describe("the interface", () => {
+  beforeEach(() => {
+    invoked.length = 0;
+    localStorage.clear();
+    document.documentElement.removeAttribute("data-theme");
+    document.body.innerHTML = "";
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+    vi.resetModules();
+    loadDocument();
+  });
+
+  test("renders every option on the real registry", async () => {
+    await boot();
+    const rendered = new Set(
+      [...document.querySelectorAll<HTMLElement>(".field [id^='f-']")].map((node) =>
+        node.id.replace(/^f-/, ""),
+      ),
+    );
+    const expected = schema.fields.filter((field) => field.id !== "register");
+    expect(rendered.size).toBe(expected.length);
+    for (const field of expected) {
+      expect(rendered.has(field.id), `${field.id} is missing a control`).toBe(true);
+    }
+  });
+
+  test("gives every group a reachable section", async () => {
+    await boot();
+    for (const group of schema.groups) {
+      const link = document.querySelector(`.rail-link[href="#view-${group.id}"]`);
+      expect(link, `${group.id} has no rail link`).not.toBeNull();
+      expect(document.getElementById(`view-${group.id}`)).not.toBeNull();
+    }
+  });
+
+  test("switches sections without leaving the page", async () => {
+    await boot();
+    const link = document.querySelector<HTMLAnchorElement>(
+      `.rail-link[href="#view-tls"]`,
+    )!;
+    link.click();
+    expect(document.getElementById("view-tls")?.hidden).toBe(false);
+    expect(document.getElementById("view-run")?.hidden).toBe(true);
+    expect(link.getAttribute("aria-current")).toBe("true");
+    expect(location.hash).toBe("#view-tls");
+  });
+
+  test("keeps tuning options behind one disclosure and opens it", async () => {
+    await boot();
+    const section = document.getElementById("view-tls")!;
+    const details = section.querySelector("details.more")!;
+    const summary = details.querySelector("summary")!;
+    expect(details.open).toBe(false);
+    expect(summary.textContent).toMatch(/^Show \d+ more options?$/);
+    (summary as HTMLElement).click();
+    expect(details.open).toBe(true);
+    expect(details.querySelectorAll("input, select").length).toBeGreaterThan(0);
+  });
+
+  test("a change is kept for the next start", async () => {
+    await boot();
+    const select = document.getElementById("f-scan") as HTMLSelectElement;
+    select.value = "ironclad";
+    select.dispatchEvent(new Event("change"));
+    const stored = JSON.parse(localStorage.getItem("aetherclient.settings.v1") ?? "{}");
+    expect(stored.scan).toBe("ironclad");
+  });
+
+  test("a toggle flips its word and its value", async () => {
+    await boot();
+    const box = document.getElementById("f-fragment") as HTMLInputElement;
+    const word = box.parentElement?.querySelector(".switch-word");
+    expect(box.checked).toBe(false);
+    expect(word?.textContent).toBe("Off");
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    expect(word?.textContent).toBe("On");
+    const stored = JSON.parse(localStorage.getItem("aetherclient.settings.v1") ?? "{}");
+    expect(stored.fragment).toBe("1");
+  });
+
+  test("a service token is never written to storage", async () => {
+    await boot();
+    const input = document.getElementById("f-access_secret") as HTMLInputElement;
+    input.value = "shh-1";
+    input.dispatchEvent(new Event("input"));
+    const stored = localStorage.getItem("aetherclient.settings.v1") ?? "";
+    expect(stored).not.toContain("shh-1");
+    expect(stored).not.toContain("access_secret");
+  });
+
+  test("start passes the settings to the engine command", async () => {
+    await boot();
+    document.getElementById("start")!.click();
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "start_tunnel")).toBe(true);
+    });
+    const call = invoked.find((entry) => entry.command === "start_tunnel")!;
+    const settings = (call.args as { settings: Record<string, string> }).settings;
+    expect(settings.protocol).toBe("masque");
+    expect(settings.bind).toBe("127.0.0.1:1819");
+  });
+
+  test("the theme control really changes the theme", async () => {
+    await boot();
+    const button = document.getElementById("theme") as HTMLButtonElement;
+    const first = document.documentElement.dataset.theme;
+    button.click();
+    const second = document.documentElement.dataset.theme;
+    expect(second).not.toBe(first);
+    expect(["light", "dark"]).toContain(second);
+  });
+
+  test("the proxy readout follows the bind field", async () => {
+    await boot();
+    const input = document.getElementById("f-bind") as HTMLInputElement;
+    input.value = "127.0.0.1:1900";
+    input.dispatchEvent(new Event("input"));
+    expect(document.getElementById("proxy")!.textContent).toBe("127.0.0.1:1900");
+  });
+
+  test("the empty log notice returns after clearing", async () => {
+    await boot();
+    const empty = document.getElementById("log-empty")!;
+    expect(document.querySelectorAll(".console-line").length).toBeGreaterThan(0);
+    expect(empty.hidden).toBe(true);
+    document.getElementById("clear-log")!.click();
+    expect(document.querySelectorAll(".console-line").length).toBe(0);
+    expect(empty.hidden).toBe(false);
+    expect(empty.textContent).toMatch(/No activity yet/);
+  });
+});
