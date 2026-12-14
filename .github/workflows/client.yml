@@ -147,3 +147,64 @@ jobs:
             Client/src-tauri/target/**/release/bundle/**/*.exe
             Client/src-tauri/target/**/release/bundle/**/*.AppImage
             Client/src-tauri/target/**/release/bundle/**/*.deb
+
+  # The Android app carries the engine in-process: the Rust library is built for the phone
+  # ABIs and the VpnService in Client/android/ turns the app into the system tunnel. The
+  # overlay is applied after `tauri android init` creates the generated project, because
+  # that directory is gitignored.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-37 build-tools;36.0.0 ndk;27.3.13750724"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: Client/src-tauri
+
+      - name: Install dependencies
+        working-directory: Client
+        run: npm ci
+
+      - name: Build the interface
+        working-directory: Client
+        run: npm run build
+
+      - name: Create the Android project
+        working-directory: Client
+        run: npm run android:init -- --ci
+
+      - name: Apply the Aether overlay
+        working-directory: Client
+        run: bash android/prepare.sh
+
+      - name: Build the APK
+        working-directory: Client
+        # build.sh finds the pinned NDK under the SDK that setup-android installed and
+        # exports the three variables the Tauri CLI, cc and boring-sys each look at.
+        run: npm run android -- --target aarch64
+
+      - name: Keep the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-client-android
+          if-no-files-found: error
+          path: Client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk

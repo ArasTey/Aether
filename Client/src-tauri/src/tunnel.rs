@@ -1,5 +1,9 @@
 //! Supervises the Aether child process: start, stream logs, publish stats, stop cleanly,
 //! and make sure nothing is left behind when the window closes.
+//!
+//! On Android the engine is linked into the app and the tun is the system VPN, so the
+//! child-process half of this module is unused there. `android.rs` owns that platform.
+#![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -84,6 +88,24 @@ struct StatsEvent {
 }
 
 pub fn start(
+    app: &AppHandle,
+    settings: &Settings,
+    binary_path: Option<&str>,
+) -> Result<(), String> {
+    // Android has no child process to spawn: the engine is linked into the app and the
+    // system VPN carries the traffic. `binary_path` is a desktop concept and is ignored.
+    #[cfg(target_os = "android")]
+    {
+        let _ = binary_path;
+        return crate::android::start(app, settings);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    start_desktop(app, settings, binary_path)
+}
+
+#[cfg(not(target_os = "android"))]
+fn start_desktop(
     app: &AppHandle,
     settings: &Settings,
     binary_path: Option<&str>,
@@ -195,6 +217,17 @@ pub fn start(
 }
 
 pub fn stop(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return crate::android::stop(app);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    stop_desktop(app)
+}
+
+#[cfg(not(target_os = "android"))]
+fn stop_desktop(app: &AppHandle) -> Result<(), String> {
     let pid = {
         let state = app.state::<AppState>();
         let mut guard = state.runner.lock().map_err(|_| "Internal state error.")?;
@@ -234,18 +267,39 @@ pub fn status(app: &AppHandle) -> Status {
 }
 
 pub fn is_running(app: &AppHandle) -> bool {
-    let state = app.state::<AppState>();
-    let Ok(mut guard) = state.runner.lock() else {
-        return false;
-    };
-    match guard.as_mut() {
-        Some(runner) => matches!(runner.child.try_wait(), Ok(None)),
-        None => false,
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        return crate::android::is_running();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let state = app.state::<AppState>();
+        let Ok(mut guard) = state.runner.lock() else {
+            return false;
+        };
+        match guard.as_mut() {
+            Some(runner) => matches!(runner.child.try_wait(), Ok(None)),
+            None => false,
+        }
     }
 }
 
 /// Called when the window is closing. Two seconds to leave quietly, then force.
 pub fn shutdown(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::shutdown(app);
+        return;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    shutdown_desktop(app);
+}
+
+#[cfg(not(target_os = "android"))]
+fn shutdown_desktop(app: &AppHandle) {
     let state = app.state::<AppState>();
     let Ok(mut guard) = state.runner.lock() else {
         return;
@@ -511,7 +565,7 @@ fn display_socks(addr: SocketAddr) -> String {
     }
 }
 
-fn set_status(app: &AppHandle, phase: &str, detail: &str) {
+pub(crate) fn set_status(app: &AppHandle, phase: &str, detail: &str) {
     let state = app.state::<AppState>();
     let Ok(mut guard) = state.status.lock() else {
         return;

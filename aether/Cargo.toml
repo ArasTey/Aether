@@ -17,7 +17,12 @@ path = "src/main.rs"
 
 [dependencies]
 quiche = { path = "../quiche/quiche", default-features = false, features = ["boringssl-boring-crate", "qlog"] }
-boring = "5.3"
+# The FFI calls in src/tls.rs use BoringSSL entry points (GREASE signature algorithms
+# among them) that 5.3 exposes and later releases removed, so this cannot float.
+boring = "=5.3.0"
+# Pins the C library too: `boring` accepts any 5.3-compatible `boring-sys`, and 5.6 no
+# longer carries the symbols `src/tls.rs` calls.
+boring-sys = "=5.3.0"
 foreign-types-shared = "0.3"
 libc = "0.2"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "process"] }
@@ -48,7 +53,7 @@ socket2 = { version = "0.6.4", features = ["all"] }
 h2 = "0.4.15"
 http = "1"
 bytes = "1"
-tokio-boring = "5.3"
+tokio-boring = "=5.3.0"
 # What --tls-cert-compression offers: certificates a server sends compressed with zlib, brotli
 # or zstd, decompressed.
 flate2 = "1.1"

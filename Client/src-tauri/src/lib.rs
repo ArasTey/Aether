@@ -1,10 +1,12 @@
-#![cfg_attr(mobile, tauri::mobile_entry_point)]
 #![allow(clippy::needless_return)]
 
 mod binary;
 mod fields;
 mod tun;
 mod tunnel;
+
+#[cfg(target_os = "android")]
+mod android;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -114,11 +116,20 @@ async fn start_system_route(
     settings: Settings,
     binary_path: Option<String>,
 ) -> Result<tun::TunStatus, String> {
+    // Android routes through the VpnService, not a sing-box default route.
+    if cfg!(target_os = "android") {
+        let _ = (app, settings, binary_path);
+        return Err("System traffic is already carried by the VPN on this platform.".into());
+    }
     tun::start(&app, &settings, binary_path.as_deref()).await
 }
 
 #[tauri::command]
 async fn stop_system_route(app: AppHandle) -> Result<tun::TunStatus, String> {
+    if cfg!(target_os = "android") {
+        let _ = app;
+        return Err("System traffic is already carried by the VPN on this platform.".into());
+    }
     tauri::async_runtime::spawn_blocking(move || tun::stop(&app))
         .await
         .map_err(|error| format!("The routing task failed: {error}"))?
@@ -337,7 +348,7 @@ async fn test_proxy(socks: String) -> Result<ProxyTest, String> {
     })
 }
 
-fn loopback_target(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn loopback_target(addr: SocketAddr) -> SocketAddr {
     if !addr.ip().is_unspecified() {
         return addr;
     }
@@ -414,9 +425,20 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(tunnel::AppState::default())
+        .setup(|_app| {
+            // The engine logs to stderr, which an Android app does not have. Route it to
+            // the activity log instead, and remember the handle the JNI bridge needs.
+            #[cfg(target_os = "android")]
+            {
+                android::install_logger();
+                android::attach(_app.handle().clone());
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             field_schema,
             start_tunnel,

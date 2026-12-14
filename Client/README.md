@@ -116,6 +116,35 @@ This is the one feature that changes the machine outside the app data folder.
 If something goes wrong while it is on, stop it from the Tunnel view; if the
 window is gone, the supervisor notices and restores the routes itself.
 
+## Android
+
+The same interface ships as an Android app, and the tunnel there is the system
+VPN rather than a SOCKS proxy:
+
+- The engine is compiled **into** the app and runs in-process, so there is no
+  download and no separate binary.
+- Pressing **Start tunnel** asks Android for VPN consent, then hands the tun
+  descriptor to a small userspace TCP/IP bridge. Every app on the phone follows
+  it, without configuring a proxy.
+- Aether excludes its own package from the VPN, so the engine's connection to
+  the network does not loop back through the interface it feeds.
+- The Setup/Engine screen and the desktop-only **System traffic** switch are
+  hidden; the proxy readout becomes the mode instead.
+- The Psiphon `pt/` transports are separate executables and are not bundled, so
+  the Psiphon handshake is unavailable on Android. MASQUE and WireGuard are.
+
+The Android-only sources live in `Client/android/` and are copied into the
+generated Tauri project by `npm run android:prepare`; see
+`Client/android/README.md` for how the pieces fit together. Build an APK with:
+
+```bash
+npm run android:init       # once, creates src-tauri/gen/android
+npm run android:prepare    # apply the overlay
+npm run android -- --target aarch64
+```
+
+The CI job in `.github/workflows/client.yml` builds the same APK.
+
 ## The sections
 
 The rail is numbered and follows the order of a decision, not the order of the

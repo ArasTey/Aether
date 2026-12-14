@@ -1,0 +1,61 @@
+# Android overlay
+
+The Tauri Android project in `src-tauri/gen/android/` is generated and gitignored. Anything
+this app adds to it — the `VpnService`, its JNI bridge, the manifest entries and the status
+bar insets — lives here instead, and `prepare.sh` copies it over the generated project.
+
+```
+Client/android/
+  app/src/main/AndroidManifest.xml        VPN service, permissions, foreground service type
+  app/src/main/java/aether/client/desktop/
+    MainActivity.kt                       edge-to-edge with window insets padding
+    AetherVpn.kt                          consent dialog + service control (called from Rust)
+    AetherVpnService.kt                   VpnService, tun descriptor, notification
+    AetherVpnNative.kt                    JNI declarations the Rust side exports
+  app/src/main/res/drawable/ic_aether_vpn.xml
+  app/proguard-rules.pro                  keeps the JNI entry points in a minified build
+  android.toolchain.cmake                 CMake toolchain for the C dependencies
+  build.sh                                finds the NDK and runs `tauri android ...`
+  prepare.sh                              applies the overlay
+```
+
+## How the tunnel works on Android
+
+1. Rust starts the engine in-process (`aether::run_with`), which opens the usual SOCKS5
+   listener on `127.0.0.1:1819`.
+2. Rust calls `AetherVpn.start`, which shows the system consent dialog if needed and then
+   starts `AetherVpnService` as a foreground service.
+3. The service calls `VpnService.Builder.establish()`, excludes its own package with
+   `addDisallowedApplication`, and passes the tun descriptor to
+   `AetherVpnNative.startTun`. The native code dups the descriptor and owns the copy.
+4. Rust's `netstack-smoltcp` bridge reads IP packets from the descriptor, terminates TCP and
+   UDP flows, and dials each one through the engine's SOCKS5 port.
+
+## Build
+
+```sh
+cd Client
+npm run build
+npm run android:prepare          # after any `tauri android init`
+npm run android -- --target aarch64 --debug
+```
+
+`npm run android` goes through `build.sh`, which locates the NDK (27.3.13750724 by
+default, override with `ANDROID_NDK_VERSION`) and exports the variables the Tauri CLI,
+`cc` and `boring-sys` each look at. It also sets `CMAKE_TOOLCHAIN_FILE` to
+`android.toolchain.cmake`; see the comment at the top of that file for why the NDK's own
+toolchain has to be the only one deciding on the C compiler.
+
+`prepare.sh` must run before Gradle compiles, so a build that started before it was applied
+needs to run again. The CI job applies the overlay between `tauri android init` and
+`tauri android build`.
+
+If an earlier build failed inside BoringSSL, remove its stale CMake cache once:
+`rm -rf src-tauri/target/*/debug/build/boring-sys-*`.
+
+## Limits
+
+- The `pt/` transports (Psiphon) are separate binaries and are not bundled in the APK, so the
+  Psiphon handshake option is unavailable on Android. MASQUE and WireGuard are built in.
+- DNS is sent to `1.1.1.1` through the tunnel, because the engine is the only resolver the
+  app can reach.

@@ -103,6 +103,11 @@ const SETTINGS_KEY = "aetherclient.settings.v1";
 const THEME_KEY = "aetherclient.theme";
 const BINARY_KEY = "aetherclient.binary";
 
+// The same interface ships on Android, where the engine is built in and the tunnel is a
+// system VPN. Desktop-only sections (the engine downloader, the extra TUN bridge) must not
+// appear there, and the left rail becomes a bottom bar on a phone.
+const isAndroid = /Android/i.test(navigator.userAgent);
+
 // Fields that appear in a group's first screen. Everything else in that group is a
 // tuning option and sits behind one disclosure, so the common case stays short.
 const CORE: Record<string, string[]> = {
@@ -232,6 +237,35 @@ function initTheme(): void {
   });
 }
 
+// Android hides what only makes sense with a separate engine binary and a desktop TUN
+// bridge. The system VPN has no local proxy address to copy, so that readout becomes the
+// mode instead.
+function applyPlatform(): void {
+  document.body.classList.toggle("android", isAndroid);
+  if (!isAndroid) return;
+
+  const engineView = document.getElementById("view-engine");
+  if (engineView) engineView.hidden = true;
+
+  const tunHeading = document.getElementById("h-tun");
+  const tunBlock = tunHeading?.closest("section");
+  if (tunBlock) tunBlock.hidden = true;
+
+  const engineLine = document.getElementById("engine-line");
+  if (engineLine) engineLine.textContent = "VPN: built in";
+
+  // There is no local proxy address to copy: the phone routes every app by itself, so the
+  // first readout describes the mode instead.
+  const proxyItem = document.querySelector<HTMLElement>("#view-run .readout-item");
+  if (proxyItem) {
+    const term = proxyItem.querySelector("dt");
+    if (term) term.textContent = "Mode";
+  }
+  el<HTMLElement>("#proxy").textContent = "All apps";
+  const copy = document.getElementById("copy");
+  if (copy) copy.hidden = true;
+}
+
 
 function buildRail(): void {
   const list = el<HTMLOListElement>("#rail");
@@ -243,7 +277,8 @@ function buildRail(): void {
       href: `#view-${group.id}`,
       label: group.title,
     })),
-    { href: "#view-engine", label: "Engine" },
+    // Android has no separate engine to fetch: the binary is part of the app.
+    ...(isAndroid ? [] : [{ href: "#view-engine", label: "Engine" }]),
   ];
 
   entries.forEach((entry, index) => {
@@ -262,6 +297,8 @@ function buildRail(): void {
 }
 
 function show(id: string): void {
+  if (isAndroid && id === "view-engine") id = "view-run";
+
   const views = document.querySelectorAll<HTMLElement>(".view");
   let matched = false;
   views.forEach((view) => {
@@ -483,6 +520,7 @@ async function updatePreview(): Promise<void> {
 
 
 function refreshProxy(): void {
+  if (isAndroid) return;
   const bind = values.bind || "127.0.0.1:1819";
   el<HTMLElement>("#proxy").textContent = bind;
 }
@@ -976,6 +1014,7 @@ async function boot(): Promise<void> {
   buildRail();
   buildViews();
   bindActions();
+  applyPlatform();
   refreshProxy();
   try {
     renderState(await invoke<TunnelState>("tunnel_status"));
@@ -985,10 +1024,12 @@ async function boot(): Promise<void> {
 
   const engineSelect = el<HTMLSelectElement>("#register-set");
   const savedRegister = values.register;
-  engineSelect.value =
-    savedRegister && engineSelect.querySelector(`option[value="${savedRegister}"]`)
-      ? savedRegister
-      : "masque";
+  if (engineSelect) {
+    engineSelect.value =
+      savedRegister && engineSelect.querySelector(`option[value="${savedRegister}"]`)
+        ? savedRegister
+        : "masque";
+  }
 
   show(location.hash.startsWith("#view-") ? location.hash.slice(1) : "view-run");
 
@@ -997,9 +1038,11 @@ async function boot(): Promise<void> {
   });
 
   addLog("system", "Aether - Client is ready.", Date.now());
-  void refreshEngine();
-  void refreshTun();
-  void updatePreview();
+  if (!isAndroid) {
+    void refreshEngine();
+    void refreshTun();
+    void updatePreview();
+  }
 }
 
 function buildStrip(): void {

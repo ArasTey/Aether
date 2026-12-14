@@ -933,6 +933,97 @@ input[type="checkbox"]:checked::after {
   }
 }
 
+/* Android replaces the side rail with a bottom tab bar: a thumb reaches the bottom of a
+   phone, and the rail would otherwise steal width from the only column on screen. Insets
+   are applied to the native view in MainActivity, so the bar sits above the system bar. */
+body.android .shell {
+  grid-template-columns: 1fr;
+  height: calc(100% - 56px);
+}
+
+body.android .rail {
+  position: fixed;
+  inset: auto 0 0 0;
+  z-index: 20;
+  flex-direction: row;
+  justify-content: flex-start;
+  /* Keep the shell's `calc(100% - 56px)` and the bar in step even if a tab grows. */
+  height: 56px;
+  border-right: 0;
+  border-top: 1px solid var(--rule);
+  padding: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--surface);
+}
+
+body.android .rail-list {
+  display: flex;
+  width: 100%;
+  /* The phone breakpoint turns the rail into a wrapped column; the bottom bar scrolls
+     sideways instead, so every section keeps the same height. */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+body.android .rail-list::-webkit-scrollbar {
+  display: none;
+}
+
+/* `hidden` loses to the `.link` display rule in the phone breakpoint. */
+body.android #copy {
+  display: none;
+}
+
+body.android .rail-link {
+  grid-template-columns: none;
+  flex: 1 0 auto;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  min-height: 52px;
+  padding: 8px 10px;
+  border-left: 0;
+  border-bottom: 2px solid transparent;
+  font-size: 12px;
+}
+
+body.android .rail-link[aria-current="true"] {
+  border-left-color: transparent;
+  border-bottom-color: var(--accent);
+}
+
+body.android .rail-num,
+body.android .rail-note {
+  display: none;
+}
+
+body.android .work {
+  padding: calc(var(--step) * 6) calc(var(--step) * 4) 88px;
+}
+
+body.android .readout,
+body.android #view-run .readout,
+body.android .readout-wide {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+body.android .readout-item {
+  border-right: 0;
+  border-bottom: 1px solid var(--rule);
+  padding-right: 8px;
+}
+
+body.android .topbar {
+  gap: 8px;
+  padding: 0 16px;
+}
+
+body.android .topbar-state {
+  font-size: 12px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

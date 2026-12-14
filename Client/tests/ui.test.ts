@@ -5,6 +5,16 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const root = resolve(__dirname, "..");
 
+/** jsdom's user agent reports neither desktop nor phone; tests override it per case. */
+const baseUserAgent = navigator.userAgent;
+
+const ANDROID_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+
+function pretendUserAgent(value: string): void {
+  Object.defineProperty(navigator, "userAgent", { value, configurable: true });
+}
+
 interface Field {
   id: string;
   group: string;
@@ -368,5 +378,24 @@ describe("the interface", () => {
     });
     expect(document.getElementById("engine-version")!.textContent).toBe("2.5.0");
     expect(document.getElementById("engine-source")!.textContent).toBe("downloaded");
+  });
+
+  test("the Android build hides what only a desktop can do", async () => {
+    pretendUserAgent(ANDROID_USER_AGENT);
+    try {
+      await boot();
+      expect(document.body.classList.contains("android")).toBe(true);
+      // Tunnel plus the option groups; there is no separate engine to fetch on a phone.
+      expect(document.querySelectorAll(".rail-link").length).toBe(schema.groups.length + 1);
+      expect(document.querySelector('.rail-link[href="#view-engine"]')).toBeNull();
+      expect(document.getElementById("view-engine")!.hidden).toBe(true);
+      const tun = document.getElementById("h-tun")!.closest("section") as HTMLElement;
+      expect(tun.hidden).toBe(true);
+      // The proxy address has no meaning when the VPN carries every app.
+      expect(document.getElementById("proxy")!.textContent).toBe("All apps");
+      expect((document.getElementById("copy") as HTMLButtonElement).hidden).toBe(true);
+    } finally {
+      pretendUserAgent(baseUserAgent);
+    }
   });
 });
