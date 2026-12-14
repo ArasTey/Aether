@@ -53,9 +53,23 @@ needs to run again. The CI job applies the overlay between `tauri android init` 
 If an earlier build failed inside BoringSSL, remove its stale CMake cache once:
 `rm -rf src-tauri/target/*/debug/build/boring-sys-*`.
 
+## Psiphon on Android
+
+Android 10+ refuses to execute a binary from writable app data, so the Psiphon console
+client cannot live beside an extracted engine the way it does on the desktop. Instead
+`build-psiphon.sh` cross-compiles it with the NDK and installs it as
+`jniLibs/<abi>/libpsiphon-tunnel-core.so`; `prepare.sh` also turns on legacy native-library
+packaging so the package manager extracts it into `nativeLibraryDir`, which is executable.
+The engine already looks for `libpsiphon-tunnel-core.so` there through
+`AETHER_NATIVE_LIB_DIR`.
+
+`prepare.sh` builds all four ABIs when Go and the NDK are available and prints a warning
+when they are not. Set `AETHER_PSIPHON_REQUIRED=1` to make a missing toolchain fatal (CI
+does this for releases), or `AETHER_SKIP_PSIPHON=1` to skip the build entirely.
+
 ## Limits
 
-- The `pt/` transports (Psiphon) are separate binaries and are not bundled in the APK, so the
-  Psiphon handshake option is unavailable on Android. MASQUE and WireGuard are built in.
+- MASQUE and WireGuard are built into the app; Psiphon is the cross-compiled transport
+  described above.
 - DNS is sent to `1.1.1.1` through the tunnel, because the engine is the only resolver the
   app can reach.

@@ -200,12 +200,12 @@ pub fn start(app: &AppHandle, settings: &Settings) -> Result<(), String> {
 }
 
 pub fn stop(app: &AppHandle) -> Result<(), String> {
-    if !RUNNING.load(Ordering::SeqCst) {
-        tunnel::set_status(app, "stopped", "Aether is idle. Nothing is proxied.");
-        return Ok(());
+    // The service can outlive `RUNNING` (a failed start, for instance), and only closing its
+    // tun descriptor takes the system VPN down, so always ask it to stop rather than trusting
+    // the flag alone.
+    if RUNNING.load(Ordering::SeqCst) {
+        tunnel::set_status(app, "stopping", "Closing the tunnel cleanly…");
     }
-
-    tunnel::set_status(app, "stopping", "Closing the tunnel cleanly…");
     if let Err(error) = kotlin_stop_vpn() {
         log::debug!("[vpn] the service was already gone: {error}");
     }
@@ -218,10 +218,10 @@ pub fn is_running() -> bool {
 }
 
 pub fn shutdown(app: &AppHandle) {
-    if RUNNING.load(Ordering::SeqCst) {
-        let _ = kotlin_stop_vpn();
-        stop_internal(app, "Aether is idle. Nothing is proxied.");
-    }
+    // Closing the window has to take a lingering VPN down too, not only a tunnel that still
+    // reports running.
+    let _ = kotlin_stop_vpn();
+    stop_internal(app, "Aether is idle. Nothing is proxied.");
 }
 
 fn configure(app: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -1000,6 +1000,11 @@ pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_stopTun(
     if let Some(app) = LOG_APP.get().cloned() {
         if RUNNING.load(Ordering::SeqCst) {
             stop_internal(&app, "The VPN was turned off.");
+        } else {
+            // The engine was already reported stopped (a failure, or an earlier Stop), but
+            // the bridge may still hold its copy of the descriptor. Drop it without
+            // overwriting the status that explained why.
+            stop_state();
         }
     }
 }

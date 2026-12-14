@@ -185,6 +185,12 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
+      # The Psiphon console client is built for each phone ABI with the NDK and shipped
+      # inside the APK, because Android 10+ will not execute a binary from app data.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: Client/src-tauri
@@ -203,6 +209,9 @@ jobs:
 
       - name: Apply the Aether overlay
         working-directory: Client
+        env:
+          # A release must carry the transport, not quietly ship without it.
+          AETHER_PSIPHON_REQUIRED: "1"
         run: bash android/prepare.sh
 
       - name: Compile against the published SDK

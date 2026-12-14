@@ -77,6 +77,19 @@ object AetherVpn {
 
     @JvmStatic
     fun stop(context: Context) {
+        // The system keeps the service bound while the tunnel is up, so `stopService` only
+        // clears its started flag and `onDestroy` (which closes the descriptor) never runs.
+        // Ask the running instance to tear the VPN down itself, and keep `stopService` as the
+        // fallback for a service that is not there.
+        val service = AetherVpnService.current()
+        if (service != null) {
+            try {
+                service.requestStop()
+                return
+            } catch (error: Exception) {
+                AetherVpnNative.tunFailed("The VPN service could not be stopped: ${error.message}")
+            }
+        }
         try {
             context.stopService(Intent(context, AetherVpnService::class.java))
         } catch (error: Exception) {
