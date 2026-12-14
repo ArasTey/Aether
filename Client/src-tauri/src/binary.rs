@@ -170,7 +170,18 @@ pub fn info(app: &AppHandle, custom: Option<&str>) -> BinaryInfo {
     match resolve(app, custom) {
         Some(resolved) => {
             let version = version_of(&resolved.path);
-            let note = if version.is_none() {
+            // An install made before the whole release folder was kept has the engine but not
+            // the transports beside it, so region handshakes fail inside the engine.
+            let stale = version.is_some()
+                && resolved.source == "downloaded"
+                && !has_transports(&resolved.path);
+            let note = if stale {
+                Some(
+                    "This engine was installed without its pt/ transports, so region handshakes \
+                     will fail. Press Download latest to replace it."
+                        .to_string(),
+                )
+            } else if version.is_none() {
                 Some(if cfg!(target_os = "macos") {
                     format!(
                         "The file exists but did not answer --version. If macOS blocked it, run: \
@@ -200,6 +211,19 @@ pub fn info(app: &AppHandle, custom: Option<&str>) -> BinaryInfo {
             note: None,
         },
     }
+}
+
+/// The psiphon transport is shipped in the release folder, under pt/.
+fn has_transports(engine: &Path) -> bool {
+    let Some(dir) = engine.parent() else {
+        return false;
+    };
+    let transport = if cfg!(windows) {
+        "psiphon-tunnel-core.exe"
+    } else {
+        "psiphon-tunnel-core"
+    };
+    dir.join("pt").join(transport).is_file() || dir.join(transport).is_file()
 }
 
 fn version_of(path: &Path) -> Option<String> {
@@ -742,6 +766,32 @@ mod tests {
         assert!(target.join("pt").join("lyrebird").is_file());
         println!("installed into {}", target.display());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_install_without_transports_is_recognized_as_stale() {
+        let root = scratch("stale-check");
+        let engine = root.join(bin_name());
+        fs::write(&engine, b"engine").unwrap();
+        assert!(!has_transports(&engine));
+
+        let transport = if cfg!(windows) {
+            "psiphon-tunnel-core.exe"
+        } else {
+            "psiphon-tunnel-core"
+        };
+        fs::write(root.join(transport), b"psiphon").unwrap();
+        assert!(has_transports(&engine));
+
+        let nested = scratch("stale-check-nested");
+        let engine = nested.join(bin_name());
+        fs::write(&engine, b"engine").unwrap();
+        fs::create_dir_all(nested.join("pt")).unwrap();
+        fs::write(nested.join("pt").join(transport), b"psiphon").unwrap();
+        assert!(has_transports(&engine));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&nested);
     }
 
     #[test]

@@ -211,7 +211,7 @@ service token does not survive a restart. The custom engine path is stored under
 | Engine missing after download | Read the activity log. On macOS, Gatekeeper may have blocked the child; the Engine view shows the exact `xattr` command. |
 | "address already in use" | Change the SOCKS5 address under Connection, or stop the other listener. |
 | Connected but apps cannot browse | Use `socks5h://` (remote DNS), confirm the app speaks SOCKS5, and press **Check route**. |
-| "psiphon needs the psiphon-tunnel-core console client" | The engine was copied out of its release folder. Press **Download latest** again; the client now installs `pt/` beside the engine. |
+| "psiphon needs the psiphon-tunnel-core console client" | The engine was installed by an older build that copied it out of its release folder. The Engine view says so when it notices the missing `pt/`; press **Download latest** to replace it. |
 | System traffic switch is disabled | It needs a connected tunnel. Start the tunnel first. |
 | System traffic fails to start | The password prompt was probably dismissed. Turn the switch off and on again; the bridge's log tail is shown in the error. |
 | No internet while system traffic is on | Stop the tunnel; the routes come off with it. If the client was killed, start it again and stop the tunnel, or reboot. |
