@@ -48,3 +48,12 @@ endif()
 set(ANDROID_PLATFORM android-24)
 set(ANDROID_STL c++_shared)
 include($ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake)
+
+# BoringSSL includes CTest, which turns BUILD_TESTING on and then pulls in
+# Google Benchmark. Benchmark's find_package(Threads) probes `-lrt`, which the
+# NDK does not ship (librt is part of libc on Android), so a fresh configure
+# aborts before the library is even built. The client never ships BoringSSL's
+# tests or benchmarks; turning them off here keeps the cross-compile focused on
+# what the app uses. A cached entry is set because CMakeLists' include(CTest)
+# runs after the toolchain and its option() must see this value already set.
+set(BUILD_TESTING OFF CACHE BOOL "Do not build dependency test suites for the Android client" FORCE)
