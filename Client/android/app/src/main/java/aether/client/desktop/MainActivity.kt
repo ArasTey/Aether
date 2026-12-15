@@ -19,20 +19,51 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        val content = findViewById<View>(android.R.id.content) ?: return
-        ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            view.setPadding(bars.left, bars.top, bars.right, max(bars.bottom, keyboard))
-            insets
+        val content = findViewById<View>(android.R.id.content)
+        if (content != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+                )
+                val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                view.setPadding(bars.left, bars.top, bars.right, max(bars.bottom, keyboard))
+                insets
+            }
         }
+
+        takeQuickAction()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeQuickAction()
     }
 
     override fun onResume() {
         super.onResume()
         current = this
+        // A cold start can reach here before the Rust half is ready. The action stays
+        // queued in `AetherQuickActions` and is retried now.
+        takeQuickAction()
+        // Offer the connect tile once. The system shows its own prompt and owns the result;
+        // posting waits until this window is actually visible, which the request requires.
+        window.decorView.post { AetherTileService.requestAdd(this) }
+    }
+
+    /**
+     * Hands the tile's request to Rust, which holds it until the interface is mounted.
+     * Called from the same process as the tile, so no intent extra is involved.
+     */
+    private fun takeQuickAction() {
+        val action = AetherQuickActions.take() ?: return
+        try {
+            AetherVpnNative.quickAction(action)
+        } catch (error: Throwable) {
+            // The native library may not be loaded yet on the first create; put it back for
+            // the resume that follows.
+            AetherQuickActions.set(action)
+        }
     }
 
     override fun onPause() {

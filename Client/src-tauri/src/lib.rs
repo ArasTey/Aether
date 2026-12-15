@@ -110,6 +110,20 @@ fn tun_status(app: AppHandle) -> tun::TunStatus {
     tun::status(&app)
 }
 
+/// The Quick Settings tile's request, once. Android keeps it until the interface is ready;
+/// the desktop build has no tile, so there is never anything to take there.
+#[tauri::command]
+fn take_quick_action() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::take_quick_action()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 #[tauri::command]
 async fn start_system_route(
     app: AppHandle,
@@ -446,6 +460,7 @@ pub fn run() {
             tunnel_status,
             binary_status,
             tun_status,
+            take_quick_action,
             start_system_route,
             stop_system_route,
             download_binary,

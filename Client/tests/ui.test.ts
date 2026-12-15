@@ -31,6 +31,8 @@ const invoked: { command: string; args: unknown }[] = [];
 const listeners = new Map<string, (event: { payload: unknown }) => void>();
 // The backend takes system routing down with the tunnel, so the mock has to as well.
 const tunState = { on: false };
+// A Quick Settings request waits in the backend until the interface takes it once.
+let nextQuickAction: string | null = null;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -91,6 +93,11 @@ vi.mock("@tauri-apps/api/core", () => ({
           cwd: "/tmp",
           error: null,
         };
+      case "take_quick_action": {
+        const action = nextQuickAction;
+        nextQuickAction = null;
+        return action;
+      }
       default:
         return undefined;
     }
@@ -125,6 +132,7 @@ describe("the interface", () => {
     invoked.length = 0;
     listeners.clear();
     tunState.on = false;
+    nextQuickAction = null;
     localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.body.innerHTML = "";
@@ -231,6 +239,33 @@ describe("the interface", () => {
     const settings = (call.args as { settings: Record<string, string> }).settings;
     expect(settings.protocol).toBe("masque");
     expect(settings.bind).toBe("127.0.0.1:1819");
+  });
+
+  test("a connect request left by the Quick Settings tile starts the tunnel", async () => {
+    nextQuickAction = "connect";
+    await boot();
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "start_tunnel")).toBe(true);
+    });
+    // Taking it is one-shot: a later focus must not start a second tunnel.
+    const starts = invoked.filter((call) => call.command === "start_tunnel").length;
+    expect(starts).toBe(1);
+  });
+
+  test("a quick-action event is consumed once and stops a live tunnel", async () => {
+    await boot();
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    nextQuickAction = "disconnect";
+    listeners.get("quick-action")!({ payload: { action: "disconnect" } });
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "stop_tunnel")).toBe(true);
+    });
+    nextQuickAction = null;
+    listeners.get("quick-action")!({ payload: { action: "disconnect" } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(invoked.filter((call) => call.command === "stop_tunnel").length).toBe(1);
   });
 
   test("the theme control really changes the theme", async () => {

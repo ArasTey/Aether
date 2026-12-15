@@ -12,4 +12,7 @@ object AetherVpnNative {
     external fun startTun(fd: Int, mtu: Int, socksPort: Int): Boolean
     external fun stopTun()
     external fun tunFailed(message: String)
+
+    /** A request from the Quick Settings tile: "connect", "disconnect" or "open". */
+    external fun quickAction(action: String)
 }

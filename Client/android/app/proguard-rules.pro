@@ -4,5 +4,8 @@
 -keep class aether.client.desktop.AetherVpn { *; }
 -keep class aether.client.desktop.AetherVpnNative { *; }
 -keep class aether.client.desktop.AetherVpnService { *; }
+-keep class aether.client.desktop.AetherTileService { *; }
+-keep class aether.client.desktop.AetherTileDialog { *; }
+-keep class aether.client.desktop.AetherQuickActions { *; }
 -keep class aether.client.desktop.MainActivity { *; }
 -keepclasseswithmembernames class * { native <methods>; }

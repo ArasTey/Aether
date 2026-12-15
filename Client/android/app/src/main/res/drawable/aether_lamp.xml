@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A square, not a dot: the interface's status lamp is a hard-edged 7px block. The tint
+     is set from the tile popup so the same drawable carries both states. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#FFFFFFFF" />
+</shape>

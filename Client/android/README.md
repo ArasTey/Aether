@@ -12,6 +12,13 @@ Client/android/
     AetherVpn.kt                          consent dialog + service control (called from Rust)
     AetherVpnService.kt                   VpnService, tun descriptor, notification
     AetherVpnNative.kt                    JNI declarations the Rust side exports
+    AetherTileService.kt                  Quick Settings connect tile
+    AetherTileDialog.kt                   tile popup: status, connect/disconnect, open app
+    AetherQuickActions.kt                 hands a tile tap to the interface in this process
+  app/src/main/res/layout/aether_tile_dialog.xml
+  app/src/main/res/values/aether_quick.xml  tile strings, button styles and the dialog theme
+  app/src/main/res/values*/aether_quick_colors.xml
+                                           the interface palette, light and dark
   app/src/main/res/drawable/ic_aether_vpn.xml
   app/proguard-rules.pro                  keeps the JNI entry points in a minified build
   android.toolchain.cmake                 CMake toolchain for the C dependencies
@@ -30,6 +37,21 @@ Client/android/
    `AetherVpnNative.startTun`. The native code dups the descriptor and owns the copy.
 4. Rust's `netstack-smoltcp` bridge reads IP packets from the descriptor, terminates TCP and
    UDP flows, and dials each one through the engine's SOCKS5 port.
+
+## Quick Settings
+
+The tile is `AetherTileService`. On Android 13 and newer the app offers it to the panel
+once, through the system's own add-tile prompt. While the tunnel is down, a tap queues a
+`connect` request and brings the interface forward, because the engine settings live in the
+web view and the first connect has to show the system's VPN consent prompt. While the tunnel is up,
+a tap opens `AetherTileDialog` with the connected state, its uptime, Disconnect and Open
+Aether. Long-pressing the tile opens the system's tile dialog; its settings button opens the
+same popup through the `QS_TILE_PREFERENCES` intent filter.
+
+The request crosses from the tile to the web view in two steps: `AetherQuickActions` holds
+it in the app process, `MainActivity` passes it to Rust, and Rust keeps it until the
+interface calls the `take_quick_action` command. That ordering makes a cold start from the
+tile behave the same as one while the app is already running.
 
 ## Build
 

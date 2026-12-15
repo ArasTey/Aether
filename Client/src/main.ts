@@ -859,6 +859,29 @@ async function stop(): Promise<void> {
   }
 }
 
+// The Quick Settings tile cannot start the engine itself: the settings live in this web
+// view and the first connect needs the system's VPN consent prompt. Android keeps the
+// request until this runs, so a cold start from the tile arrives here too.
+async function consumeQuickAction(): Promise<void> {
+  let action: string | null = null;
+  try {
+    action = await invoke<string | null>("take_quick_action");
+  } catch {
+    return;
+  }
+  if (!action) return;
+
+  if (action === "connect") {
+    if (["starting", "connected", "stopping"].includes(phase)) return;
+    await start();
+  } else if (action === "disconnect") {
+    if (["stopped", "error"].includes(phase)) return;
+    await stop();
+  } else if (action === "open") {
+    show("view-run");
+  }
+}
+
 async function check(): Promise<void> {
   clearNote();
   const button = el<HTMLButtonElement>("#check");
@@ -993,6 +1016,9 @@ async function bindEvents(): Promise<void> {
     listen<TunProgress>("tun-progress", (event) => {
       if (tunBusy) tunNote(event.payload.detail);
     }),
+    // A wake-up only: the action is taken from Rust so the boot check and this event
+    // cannot both act on the same tap.
+    listen<{ action: string }>("quick-action", () => void consumeQuickAction()),
   ]);
 }
 
@@ -1035,6 +1061,14 @@ async function boot(): Promise<void> {
 
   await bindEvents().catch((error) => {
     addLog("system", `Could not subscribe to engine events: ${String(error)}`, Date.now());
+  });
+
+  // The tile can open the app before the web view is mounted, and a request can arrive
+  // while the process is alive but the web view is not listening. Both paths end here.
+  void consumeQuickAction();
+  window.addEventListener("focus", () => void consumeQuickAction());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void consumeQuickAction();
   });
 
   addLog("system", "Aether - Client is ready.", Date.now());

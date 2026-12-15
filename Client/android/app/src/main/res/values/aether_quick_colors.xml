@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The interface palette, as native colour resources. Keep these values in step with
+     Client/src/styles.css: paper and graphite neutrals, one copper accent, and the single
+     green that only means "passing". -->
+<resources>
+    <color name="aether_paper">#F5F4F0</color>
+    <color name="aether_surface">#FCFBF8</color>
+    <color name="aether_ink">#17191B</color>
+    <color name="aether_ink_2">#4B5158</color>
+    <color name="aether_rule">#D8D5CE</color>
+    <color name="aether_rule_strong">#B9B5AB</color>
+    <color name="aether_accent">#8A3D0B</color>
+    <color name="aether_accent_ink">#FFFAF4</color>
+    <color name="aether_accent_wash">#F0E4D8</color>
+    <color name="aether_accent_press">#6F3108</color>
+    <color name="aether_ok">#0B6B46</color>
+</resources>

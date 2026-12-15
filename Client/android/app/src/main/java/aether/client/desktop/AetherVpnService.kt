@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 
 /**
@@ -32,6 +33,22 @@ class AetherVpnService : VpnService() {
     /** The descriptor is closed and the service is going away; nothing may start again. */
     @Volatile
     private var stopped = false
+
+    /** The bridge accepted the descriptor, so the system VPN is really carrying traffic. */
+    @Volatile
+    private var tunnelled = false
+
+    /** `elapsedRealtime` when the bridge came up, for the tile popup's uptime. */
+    @Volatile
+    private var upSince = 0L
+
+    /** True only while the tun descriptor is open and the bridge is running. */
+    val isUp: Boolean
+        get() = tunnelled && !stopped
+
+    /** How long the tunnel has been up, in milliseconds; zero when it is not. */
+    val connectedForMs: Long
+        get() = if (isUp && upSince > 0L) SystemClock.elapsedRealtime() - upSince else 0L
 
     override fun onCreate() {
         active = this
@@ -112,8 +129,14 @@ class AetherVpnService : VpnService() {
         val started = AetherVpnNative.startTun(descriptor.fd, MTU, socksPort)
         if (!started) {
             closeTunnel()
+            AetherTileService.refresh(this)
+            return false
         }
-        return started
+
+        tunnelled = true
+        upSince = SystemClock.elapsedRealtime()
+        AetherTileService.refresh(this)
+        return true
     }
 
     /**
@@ -128,6 +151,8 @@ class AetherVpnService : VpnService() {
         }
         stopped = true
         established = false
+        tunnelled = false
+        upSince = 0L
 
         // Stop the bridge first so it cannot report an error for the descriptor that is about
         // to close. Closing the descriptor is the part `onDestroy` used to own; doing it here
@@ -135,6 +160,7 @@ class AetherVpnService : VpnService() {
         AetherVpnNative.stopTun()
         closeTunnel()
         stopForegroundCompat()
+        AetherTileService.refresh(this)
         stopSelf()
     }
 

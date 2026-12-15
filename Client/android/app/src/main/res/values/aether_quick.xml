@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="aether_tile_label">Aether</string>
+    <string name="aether_tile_a11y_connect">Connect Aether</string>
+    <string name="aether_tile_a11y_connected">Aether is connected. Open the tunnel controls.</string>
+
+    <string name="aether_quick_brand">Aether</string>
+    <string name="aether_quick_brand_suffix">Client</string>
+    <string name="aether_quick_title">Tunnel</string>
+    <string name="aether_quick_connect">Connect</string>
+    <string name="aether_quick_disconnect">Disconnect</string>
+    <string name="aether_quick_connected">Connected</string>
+    <string name="aether_quick_disconnected">Not connected</string>
+    <string name="aether_quick_detail_connected">Every app on this device is going through the tunnel.</string>
+    <string name="aether_quick_detail_disconnected">Connect to route every app on this device through Aether.</string>
+    <string name="aether_quick_uptime">Uptime</string>
+    <string name="aether_quick_uptime_none">—</string>
+    <string name="aether_quick_open">Open Aether</string>
+    <string name="aether_quick_close">Close</string>
+
+    <!-- Buttons carry the interface's button language: 36dp tall, 13sp medium, a 2dp
+         corner and a single hairline border. The colour lists in res/color supply the
+         pressed and disabled states, so a press reads the same as it does in the app. -->
+    <style name="Widget.Aether.QuickButton" parent="Widget.Material3.Button">
+        <item name="android:minHeight">36dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:letterSpacing">0</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="cornerRadius">2dp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+        <item name="elevation">0dp</item>
+    </style>
+
+    <style name="Widget.Aether.QuickButton.Primary" parent="Widget.Aether.QuickButton">
+        <item name="backgroundTint">@color/aether_primary_bg</item>
+        <item name="android:textColor">@color/aether_primary_ink</item>
+    </style>
+
+    <style name="Widget.Aether.QuickButton.Outlined" parent="Widget.Aether.QuickButton">
+        <item name="backgroundTint">@color/aether_outline_bg</item>
+        <item name="strokeColor">@color/aether_outline_stroke</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:textColor">@color/aether_ink</item>
+    </style>
+
+    <style name="Widget.Aether.QuickButton.Quiet" parent="Widget.Aether.QuickButton">
+        <item name="android:minHeight">34dp</item>
+        <item name="backgroundTint">@color/aether_quiet_bg</item>
+        <item name="android:textColor">@color/aether_quiet_ink</item>
+    </style>
+
+    <!-- The popup speaks the same language as the interface: paper surface, hairline rule,
+         square corners. No Material card, elevation or window title of its own. -->
+    <style name="Theme.Aether.QuickDialog" parent="Theme.Material3.DayNight.Dialog">
+        <item name="android:windowCloseOnTouchOutside">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@drawable/aether_quick_bg</item>
+        <item name="android:colorBackgroundFloating">@color/aether_surface</item>
+    </style>
+</resources>

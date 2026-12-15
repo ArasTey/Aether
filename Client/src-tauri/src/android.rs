@@ -57,6 +57,9 @@ struct Running {
 
 static STATE: Mutex<Option<Running>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// A Quick Settings request that the web view has not consumed yet. The activity may arrive
+/// before the interface has mounted, so the action waits here instead of being dropped.
+static QUICK_ACTION: Mutex<Option<String>> = Mutex::new(None);
 static LOG_APP: OnceLock<AppHandle> = OnceLock::new();
 /// `AetherVpn` resolved through the app's own class loader. A thread this process attaches
 /// later cannot `FindClass` an application class — the lookup would only see the system
@@ -215,6 +218,12 @@ pub fn stop(app: &AppHandle) -> Result<(), String> {
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
+}
+
+/// Takes the tile's pending request, if any. The interface calls this on boot, on focus and
+/// after the `quick-action` event, so a request survives either ordering.
+pub fn take_quick_action() -> Option<String> {
+    QUICK_ACTION.lock().ok().and_then(|mut guard| guard.take())
 }
 
 pub fn shutdown(app: &AppHandle) {
@@ -1021,5 +1030,29 @@ pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_tunFailed(
         .unwrap_or_else(|_| "The VPN could not start.".to_string());
     if let Some(app) = LOG_APP.get().cloned() {
         fail(&app, &text);
+    }
+}
+
+/// Called by `MainActivity` when the Quick Settings tile asked for something. The action is
+/// kept until the interface consumes it; the event is only a wake-up for a mounted web view.
+#[no_mangle]
+pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_quickAction(
+    mut env: JNIEnv,
+    _class: JClass,
+    action: JString,
+) {
+    let text: String = match env.get_string(&action) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+    let action = text.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "connect" | "disconnect" | "open") {
+        return;
+    }
+    if let Ok(mut guard) = QUICK_ACTION.lock() {
+        *guard = Some(action.clone());
+    }
+    if let Some(app) = LOG_APP.get().cloned() {
+        let _ = app.emit("quick-action", json!({ "action": action }));
     }
 }

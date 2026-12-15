@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The dark half of the interface palette; see values/aether_quick_colors.xml. -->
+<resources>
+    <color name="aether_paper">#101214</color>
+    <color name="aether_surface">#15181B</color>
+    <color name="aether_ink">#E7E4DD</color>
+    <color name="aether_ink_2">#A4A9AF</color>
+    <color name="aether_rule">#292D32</color>
+    <color name="aether_rule_strong">#3D434A</color>
+    <color name="aether_accent">#E59A52</color>
+    <color name="aether_accent_ink">#1A1208</color>
+    <color name="aether_accent_wash">#2A2119</color>
+    <color name="aether_accent_press">#F3B46F</color>
+    <color name="aether_ok">#5FCE9B</color>
+</resources>

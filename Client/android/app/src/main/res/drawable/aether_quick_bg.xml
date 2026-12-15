@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The popup is a surface panel: paper background, one hairline rule, the interface's
+     2dp corner. The theme sets this as the window background so the dialog never flashes
+     a default Material card before the layout draws. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/aether_surface" />
+    <stroke
+        android:width="1dp"
+        android:color="@color/aether_rule" />
+    <corners android:radius="2dp" />
+</shape>

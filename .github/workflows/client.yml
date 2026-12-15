@@ -131,6 +131,11 @@ jobs:
             `arm64` for most phones, `armv7` for older 32-bit devices, and
             `x86`/`x86_64` for emulators.
 
+            A Quick Settings tile starts the tunnel without opening the app,
+            and a long press opens its controls. The tile is offered once on
+            Android 13 and newer, and the first connect still asks for the
+            system VPN consent.
+
             The desktop builds are unsigned: on macOS, right-click the app and
             choose Open the first time; on Windows, SmartScreen warns about an
             unknown publisher. The Android APKs are signed with the project key
