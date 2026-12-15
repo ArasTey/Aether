@@ -123,14 +123,14 @@
         android:layout_height="1dp"
         android:background="@color/aether_rule" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/quick_primary"
         style="@style/Widget.Aether.QuickButton.Primary"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/quick_open"
         style="@style/Widget.Aether.QuickButton.Outlined"
         android:layout_width="match_parent"
@@ -138,7 +138,7 @@
         android:layout_marginTop="8dp"
         android:text="@string/aether_quick_open" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/quick_close"
         style="@style/Widget.Aether.QuickButton.Quiet"
         android:layout_width="match_parent"
