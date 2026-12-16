@@ -140,7 +140,7 @@ jobs:
             choose Open the first time; on Windows, SmartScreen warns about an
             unknown publisher. The Android APKs are signed with the project key
             and install directly.
-          prerelease: true
+          prerelease: false
           releaseDraft: false
           includeUpdaterJson: false
           uploadPlainBinary: false
