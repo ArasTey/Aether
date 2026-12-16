@@ -10,12 +10,18 @@ Client/android/
   app/src/main/java/aether/client/desktop/
     MainActivity.kt                       edge-to-edge with window insets padding
     AetherVpn.kt                          consent dialog + service control (called from Rust)
-    AetherVpnService.kt                   VpnService, tun descriptor, notification
+    AetherVpnService.kt                   VpnService, tun descriptor, tunnel notification
     AetherVpnNative.kt                    JNI declarations the Rust side exports
     AetherTileService.kt                  Quick Settings connect tile
     AetherTileDialog.kt                   tile popup: status, connect/disconnect, open app
     AetherQuickActions.kt                 hands a tile tap to the interface in this process
+    AetherNotifications.kt                POST_NOTIFICATIONS request, sequenced at connect
+    AetherClipboard.kt                    system clipboard for the log's Copy action
   app/src/main/res/layout/aether_tile_dialog.xml
+  app/src/main/res/layout/aether_notification.xml
+                                                the tunnel notification's expanded RemoteViews
+  app/src/main/res/layout/aether_notification_heads_up.xml
+                                                its compact popup and collapsed row
   app/src/main/res/values/aether_quick.xml  tile strings, button styles and the dialog theme
   app/src/main/res/values*/aether_quick_colors.xml
                                            the interface palette, light and dark
@@ -52,6 +58,27 @@ The request crosses from the tile to the web view in two steps: `AetherQuickActi
 it in the app process, `MainActivity` passes it to Rust, and Rust keeps it until the
 interface calls the `take_quick_action` command. That ordering makes a cold start from the
 tile behave the same as one while the app is already running.
+
+## Tunnel notification
+
+While the tunnel is up the foreground service posts a custom notification: status lamp,
+`Connected for …` uptime, the same Down/Up totals and per-second rates as the Run screen,
+and `Disconnect` and `Open Aether` buttons. Counters come from
+`AetherVpnNative.tunStats`, which exports the engine's own `aether::stats` values, so the
+notification and the interface cannot drift apart. The service samples them every two
+seconds and updates the same notification; `Disconnect` is a `PendingIntent` carrying
+`ACTION_STOP`, the same path the Stop button uses.
+
+The service starts on a quiet channel while the engine is still discovering a route and
+moves to a high-importance, silent channel once Rust reports that the engine's SOCKS5
+listener answers. High importance is what allows the heads-up popup; the channel itself is
+silent, so the popup vibrates once and the repeated counter updates never alert again. The
+popup and the collapsed shade use the compact layout (lamp, status, Down/Up pair and
+Disconnect); the full readout opens when the notification is expanded. A new id carries the
+popup because Android fixes a channel's importance when the notification is posted. On
+Android 13 and newer, `AetherNotifications` asks for `POST_NOTIFICATIONS` at connect time,
+before the VPN consent dialog, so the two prompts do not stack. A refusal does not block
+the tunnel; it only means the notification is hidden.
 
 ## Build
 

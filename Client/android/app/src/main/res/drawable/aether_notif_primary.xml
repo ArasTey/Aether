@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The accent button from the interface, as a notification can draw it: a 2dp corner and
+     the pressed colour from the same palette. Notification actions are plain TextViews
+     here, so the state list lives in the background instead of a Material ripple. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/aether_accent_press" />
+            <corners android:radius="2dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/aether_accent" />
+            <corners android:radius="2dp" />
+        </shape>
+    </item>
+</selector>

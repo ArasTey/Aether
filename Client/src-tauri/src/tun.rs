@@ -14,7 +14,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -211,7 +212,7 @@ pub fn status(app: &AppHandle) -> TunStatus {
     };
 
     let bridge = bridge_path(&dir);
-    let version = path_version(&bridge);
+    let version = known_version(&bridge);
     let installed = version.is_some();
 
     let (active, detail) = match running_pid(&dir) {
@@ -247,11 +248,9 @@ fn path_version(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    let output = Command::new(path)
-        .arg("version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = Command::new(path);
+    command.arg("version").stdin(Stdio::null());
+    let output = crate::no_console(&mut command).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -260,6 +259,27 @@ fn path_version(path: &Path) -> Option<String> {
         text = String::from_utf8_lossy(&output.stderr).trim().to_string();
     }
     text.lines().next().map(|line| line.to_string())
+}
+
+/// The bridge is asked for its version on every status read, and leaving a tunnel makes the
+/// interface read the status several times while the routes come back. One probe per
+/// installed file is enough; a failed probe is retried rather than remembered.
+static VERSION: Mutex<Option<(PathBuf, Option<SystemTime>, String)>> = Mutex::new(None);
+
+fn known_version(path: &Path) -> Option<String> {
+    let stamp = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if let Ok(cache) = VERSION.lock() {
+        if let Some((known, known_stamp, version)) = cache.as_ref() {
+            if known == path && known_stamp == &stamp {
+                return Some(version.clone());
+            }
+        }
+    }
+    let version = path_version(path)?;
+    if let Ok(mut cache) = VERSION.lock() {
+        *cache = Some((path.to_path_buf(), stamp, version.clone()));
+    }
+    Some(version)
 }
 
 /// Pid from the file when that process still exists. A root process answers EPERM to a
@@ -285,10 +305,9 @@ fn running_pid(dir: &Path) -> Option<u32> {
     }
     #[cfg(windows)]
     {
-        let output = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
-            .ok()?;
+        let mut command = Command::new("tasklist");
+        command.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+        let output = crate::no_console(&mut command).output().ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
         if text.contains(&pid.to_string()) {
             Some(pid)
@@ -981,7 +1000,6 @@ exit 0
     )
 }
 
-
 #[cfg(windows)]
 fn supervisor_script(dir: &Path, gui_pid: u32) -> String {
     let dir = dir.display().to_string();
@@ -1043,16 +1061,15 @@ fn launch_supervisor(dir: &Path) -> Result<(), String> {
             .map_err(|error| format!("Could not write {}: {error}", launcher.display()))?;
         make_executable(&launcher)?;
         let launcher_arg = launcher.display().to_string();
-        return run_privileged("pkexec", &["/bin/sh", launcher_arg.as_str()])
-            .map_err(|error| {
-                if error.contains("not available") {
-                    "System-wide routing needs pkexec, which this system does not have. Install \
+        return run_privileged("pkexec", &["/bin/sh", launcher_arg.as_str()]).map_err(|error| {
+            if error.contains("not available") {
+                "System-wide routing needs pkexec, which this system does not have. Install \
                      polkit, or keep using the proxy."
-                        .to_string()
-                } else {
-                    error
-                }
-            });
+                    .to_string()
+            } else {
+                error
+            }
+        });
     }
     #[allow(unreachable_code)]
     {

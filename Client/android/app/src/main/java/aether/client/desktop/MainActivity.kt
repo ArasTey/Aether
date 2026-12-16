@@ -71,6 +71,19 @@ class MainActivity : TauriActivity() {
         super.onPause()
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == AetherNotifications.REQUEST) {
+            // The tunnel start is retried by Rust; letting it proceed now is the whole
+            // point of waiting here.
+            AetherNotifications.onResult()
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == AetherVpn.REQUEST_VPN) {
             AetherVpn.onConsentResult(resultCode)

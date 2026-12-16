@@ -130,6 +130,8 @@ VPN rather than a SOCKS proxy:
   the network does not loop back through the interface it feeds.
 - The Setup/Engine screen and the desktop-only **System traffic** switch are
   hidden; the proxy readout becomes the mode instead.
+- **Copy** writes the activity log through the Android clipboard from the engine
+  side. The WebView's own clipboard API is refused there even during a real tap.
 - The Psiphon `pt/` transports are separate executables and are not bundled, so
   the Psiphon handshake is unavailable on Android. MASQUE and WireGuard are.
 
@@ -152,7 +154,7 @@ help text.
 
 | # | Section | What lives there |
 | --- | --- | --- |
-| 01 | Tunnel | Start, stop, route check, live totals and rate, proxy address, engine log |
+| 01 | Tunnel | Start, stop, route check, live totals and rate, proxy address, engine log (copy or clear), a collapsed command line |
 | 02 | Connection | Listen addresses, address family, counters, exit-country policy, reconnect, firewall mark |
 | 03 | Protocol | Carrier, MASQUE transport, forced peers, gool and double-hop endpoints |
 | 04 | Scan | Scan depth and obfuscation profile |
@@ -182,6 +184,14 @@ entry cannot exist, so parity is structural rather than hand-maintained.
 
 `Engine → Exact settings` prints the environment the engine will receive, with
 secrets masked. Copy it to reproduce a run from a shell.
+
+The collapsed **Command line** under the activity log accepts a line the way you
+would type it for the engine, for example
+`aether --masque --turbo -4 --noize gfw`. It uses the same aliases and choices and
+starts from the registry defaults, so the form ends up where a fresh engine run
+with that line would: options the command does not name return to their defaults.
+`--register` is reported rather than saved, because it is an action and not a
+tunnel setting; registration keeps its own control.
 
 `npm run check` proves the claim against the upstream source:
 
@@ -213,7 +223,14 @@ extra is `RUST_LOG`), 139 flags resolved, none missing.
   directory inside the app data folder so identities persist. Inherited
   `AETHER_*`, `RUST_LOG`, and proxy variables are removed first; Aether - Client is the
   source of truth. Stop sends `SIGINT` to the group, then `SIGKILL` after a few
-  seconds; Windows uses `taskkill /T`. Closing the window stops the child.
+  seconds; Windows asks the system with `taskkill /T` and forces the tree with `/F`
+  after the same grace. Neither the request nor the wait runs on the thread
+  answering the interface, and no helper opens a console window. Closing the window
+  stops the child.
+- **When something goes wrong:** the run keeps one file, `client.log`, in the app
+  data folder. It is replaced at start, the stop path writes its steps, and a panic
+  keeps its message and backtrace — which is the only trace a windowed Windows build
+  has, since it has no console to print to.
 - **State:** the header word and the signal strip follow the supervisor's
   phases (`starting`, `connected`, `stopping`, `error`), not a timer.
 - **Secrets:** service tokens and enrolment tokens travel through the
@@ -251,6 +268,7 @@ service token does not survive a restart. The custom engine path is stored under
 | Counters read the same number | The totals are cumulative and only grow while traffic goes through the proxy. The small rate beside each total shows the current speed; an idle tunnel correctly reads `0 B/s`. |
 | No internet while system traffic is on | Stop the tunnel; the routes come off with it. If the client was killed, start it again and stop the tunnel, or reboot. |
 | Route check reports WARP off | Another proxy owns the port, or the tunnel is still starting. Wait and re-check. |
+| The window vanishes after **Stop** | Read `client.log` in the app data folder (`%APPDATA%\aether.client.desktop` on Windows, `~/Library/Application Support/aether.client.desktop` on macOS). The last line is the step that ran; a panic is recorded there with its backtrace. |
 | GitHub 403 | Anonymous API rate limit. Wait a few minutes, or set a binary you built. |
 | No build for this platform | Build Aether from source and set the path under Engine → Custom engine path. |
 | Strict network, nothing works | Try scan depth `thorough` or `ironclad`, an obfuscation profile such as `gfw`, MASQUE transport `h2`, or a `handshake via` region. |
@@ -263,6 +281,7 @@ Client/
   src/main.ts                   schema-driven rendering, state, events, actions
   src/styles.css                tokens, layout, light and dark themes
   src-tauri/src/fields.rs       the option registry and the environment builder
+  src-tauri/src/command.rs      a pasted engine command, applied to the registry
   src-tauri/src/binary.rs       resolve/download/verify/install the engine
   src-tauri/src/tunnel.rs       child supervision, logs, counters, readiness
   src-tauri/src/tun.rs          system-wide routing: bridge, config, supervisor

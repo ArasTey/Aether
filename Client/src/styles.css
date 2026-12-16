@@ -266,6 +266,25 @@ pre,
   min-height: 0;
 }
 
+/* The log's own 232px floor wins over the flex shrink when the command line opens, so its
+   box grew past the block and painted over the summary on Android. Let it give up the room
+   instead; it already scrolls on its own. */
+#view-run .console {
+  min-height: 0;
+}
+
+/* On a phone the metrics leave less room than the command line needs, so with the block
+   open the run view takes its natural height and the work area scrolls to it. The log keeps
+   a fixed, scrollable box rather than a share of a view that no longer fits. */
+body.command-open #view-run:not([hidden]) {
+  flex: 1 0 auto;
+}
+
+body.command-open #view-run .console {
+  flex: 0 0 auto;
+  height: 232px;
+}
+
 .view-head {
   margin-bottom: calc(var(--step) * 6);
 }
@@ -745,6 +764,31 @@ input[type="checkbox"]:checked::after {
   text-underline-offset: 3px;
 }
 
+/* The command line is a shortcut, not a new way to drive the app: it sits collapsed
+   under the activity log and only opens when someone reaches for it. */
+.command-block {
+  margin-top: calc(var(--step) * 2);
+  border-top: 1px solid var(--rule);
+  border-bottom: 0;
+}
+
+.command-body {
+  padding: 0 0 calc(var(--step) * 4) 18px;
+}
+
+.command-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.command-row input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
 
 .env {
   max-height: 260px;
@@ -806,6 +850,122 @@ input[type="checkbox"]:checked::after {
   background: var(--surface);
   color: var(--ink);
   font-size: 13px;
+}
+
+/* The tunnel popup is the same card the system notification draws, with the interface's
+   own pieces: paper surface, hairline rules, the status lamp, mono counters and the accent
+   button. It sits under the top bar and leaves the rest of the screen reachable. */
+.popup {
+  position: fixed;
+  z-index: 30;
+  top: calc(56px + 12px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  width: min(420px, calc(100vw - 24px));
+  transform: translateX(-50%);
+  padding: 14px 16px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 12px 32px rgb(23 25 27 / 18%);
+  animation: popup-in 140ms ease-out;
+}
+
+@keyframes popup-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .popup {
+    animation: none;
+  }
+}
+
+.popup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.popup-head h2 {
+  font-size: 18px;
+}
+
+.popup-status {
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.popup-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink-2);
+  font: 400 20px/1 var(--sans);
+}
+
+.popup-close:hover {
+  background: var(--accent-wash);
+  color: var(--ink);
+}
+
+.popup-detail {
+  margin-top: 3px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.popup-readout {
+  display: flex;
+  gap: 16px;
+  margin: 12px 0 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+
+.popup-readout div {
+  flex: 1;
+  min-width: 0;
+}
+
+.popup-readout dt {
+  color: var(--ink-2);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.popup-readout dd {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.popup-readout .rate {
+  margin-left: 8px;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.popup-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.popup-actions .btn {
+  flex: 1;
 }
 
 

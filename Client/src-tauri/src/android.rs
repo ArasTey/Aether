@@ -14,14 +14,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use jni::objects::{GlobalRef, JClass, JString, JValue, JValueOwned};
-use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, jlongArray, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use netstack_smoltcp::udp::UdpMsg;
 use netstack_smoltcp::{Stack, StackBuilder, TcpListener, UdpSocket as VpnUdpSocket};
@@ -57,6 +57,9 @@ struct Running {
 
 static STATE: Mutex<Option<Running>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Bumped for each start, so a readiness watcher left over from a previous run cannot report
+/// the next one connected.
+static RUN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// A Quick Settings request that the web view has not consumed yet. The activity may arrive
 /// before the interface has mounted, so the action waits here instead of being dropped.
 static QUICK_ACTION: Mutex<Option<String>> = Mutex::new(None);
@@ -120,6 +123,7 @@ pub fn start(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("The tunnel is already running.".into());
     }
+    RUN_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Err(error) = configure(app, settings) {
         RUNNING.store(false, Ordering::SeqCst);
         return Err(error);
@@ -333,6 +337,44 @@ fn is_stopping() -> bool {
         .unwrap_or(true)
 }
 
+/// Reports connected only once the engine's SOCKS5 listener answers, which is when a route to a
+/// gateway exists. The VPN descriptor and the listener are both up earlier, so the screen would
+/// otherwise claim a live tunnel while discovery is still running.
+fn watch_serving(app: AppHandle, socks: SocketAddr, epoch: u64) {
+    std::thread::spawn(move || {
+        while RUNNING.load(Ordering::SeqCst) && RUN_EPOCH.load(Ordering::SeqCst) == epoch {
+            if crate::tunnel::socks_answers(socks) {
+                if RUNNING.load(Ordering::SeqCst) && RUN_EPOCH.load(Ordering::SeqCst) == epoch {
+                    tunnel::set_status_if(
+                        &app,
+                        "starting",
+                        "connected",
+                        "Every app now reaches the internet through Aether.",
+                    );
+                    notify_engine_connected();
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Tells the foreground service that the engine has a route, so it can replace the quiet
+/// "Connecting" notification with the popup. Best effort: if the service is gone the
+/// notification simply stays quiet.
+fn notify_engine_connected() {
+    let result = with_android(|env, context| {
+        let class = load_class(env, context, "aether.client.desktop.AetherVpnService")?;
+        env.call_static_method(&class, "engineConnected", "()V", &[])
+            .map_err(|error| format!("Could not notify the VPN service: {error}"))?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("{error}");
+    }
+}
+
 fn spawn_stats(app: AppHandle) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut last = aether::stats::snapshot();
@@ -417,7 +459,10 @@ fn attach_bridge(
             Ok(tun) => Arc::new(tun),
             Err(error) => {
                 if RUNNING.load(Ordering::SeqCst) {
-                    fail(&app, &format!("Could not wait on the VPN descriptor: {error}"));
+                    fail(
+                        &app,
+                        &format!("Could not wait on the VPN descriptor: {error}"),
+                    );
                 }
                 return;
             }
@@ -516,10 +561,7 @@ async fn read_tun(
     }
 }
 
-async fn write_tun(
-    tun: Arc<AsyncFd<File>>,
-    mut stream: SplitStream<Stack>,
-) -> std::io::Result<()> {
+async fn write_tun(tun: Arc<AsyncFd<File>>, mut stream: SplitStream<Stack>) -> std::io::Result<()> {
     while let Some(packet) = stream.next().await {
         let packet = packet?;
         loop {
@@ -660,9 +702,7 @@ impl SocksUdp {
         }
 
         // UDP ASSOCIATE from an unspecified address lets the proxy choose the relay.
-        control
-            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await?;
+        control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         let mut relay = read_reply(&mut control).await?;
         if relay.ip().is_unspecified() {
             relay.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -825,7 +865,11 @@ async fn udp_loop(udp: VpnUdpSocket, socks: SocketAddr) {
 /// A resolver is normally asked over UDP; netd sends the query to the address the VPN
 /// advertises. The TCP form of the same protocol is identical apart from the two-byte length
 /// in front of the message, and the engine's SOCKS listener always carries TCP.
-async fn dns_over_tcp(socks: SocketAddr, server: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
+async fn dns_over_tcp(
+    socks: SocketAddr,
+    server: SocketAddr,
+    query: &[u8],
+) -> std::io::Result<Vec<u8>> {
     let length = u16::try_from(query.len())
         .map_err(|_| std::io::Error::other("the DNS query is too long for TCP"))?;
     let exchange = async {
@@ -875,17 +919,19 @@ fn with_android<T>(
     result
 }
 
-/// Resolves `aether.client.desktop.AetherVpn` through the context's own class loader, so
-/// the lookup works from any thread and does not depend on the calling class.
-fn vpn_class(env: &mut JNIEnv, context: &jni::objects::JObject) -> Result<GlobalRef, String> {
+/// Resolves an application class through the context's own class loader, so the lookup
+/// works from any thread and does not depend on the calling class.
+fn load_class(
+    env: &mut JNIEnv,
+    context: &jni::objects::JObject,
+    class: &str,
+) -> Result<GlobalRef, String> {
     let loader = env
         .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
         .and_then(|value| value.l())
         .map_err(|error| format!("Could not reach the app class loader: {error}"))?;
-    let name = env
-        .new_string("aether.client.desktop.AetherVpn")
-        .map_err(|error| error.to_string())?;
-    let class = env
+    let name = env.new_string(class).map_err(|error| error.to_string())?;
+    let found = env
         .call_method(
             &loader,
             "loadClass",
@@ -893,9 +939,31 @@ fn vpn_class(env: &mut JNIEnv, context: &jni::objects::JObject) -> Result<Global
             &[JValue::Object(&name)],
         )
         .and_then(|value| value.l())
-        .map_err(|error| format!("Could not load AetherVpn: {error}"))?;
-    env.new_global_ref(&class)
-        .map_err(|error| format!("Could not keep AetherVpn: {error}"))
+        .map_err(|error| format!("Could not load {class}: {error}"))?;
+    env.new_global_ref(&found)
+        .map_err(|error| format!("Could not keep {class}: {error}"))
+}
+
+/// Resolves `aether.client.desktop.AetherVpn` through the context's own class loader.
+fn vpn_class(env: &mut JNIEnv, context: &jni::objects::JObject) -> Result<GlobalRef, String> {
+    load_class(env, context, "aether.client.desktop.AetherVpn")
+}
+
+/// Writes text to the system clipboard. The WebView's clipboard API is refused inside this
+/// shell even during a real tap, so the Copy action goes through Android directly.
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    with_android(|env, context| {
+        let class = load_class(env, context, "aether.client.desktop.AetherClipboard")?;
+        let value = env.new_string(text).map_err(|error| error.to_string())?;
+        env.call_static_method(
+            &class,
+            "copy",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            &[JValue::Object(context), JValue::Object(&value)],
+        )
+        .map_err(|error| format!("The clipboard refused: {error}"))?;
+        Ok(())
+    })
 }
 
 fn vpn() -> Result<&'static GlobalRef, String> {
@@ -986,11 +1054,25 @@ pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_startTun(
                     "ts": now_ms(),
                 }),
             );
-            tunnel::set_status(
-                &app,
-                "connected",
-                "Every app now reaches the internet through Aether.",
-            );
+            // The engine binds its SOCKS5 listener before it has found a gateway, so the VPN
+            // descriptor being up does not mean the tunnel is ready. Stay on "starting" (the
+            // interface shows "Connecting") until the listener actually answers.
+            let socks = STATE
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|running| running.socks));
+            match socks {
+                Some(socks) => watch_serving(app.clone(), socks, RUN_EPOCH.load(Ordering::SeqCst)),
+                None => {
+                    tunnel::set_status_if(
+                        &app,
+                        "starting",
+                        "connected",
+                        "Every app now reaches the internet through Aether.",
+                    );
+                    notify_engine_connected();
+                }
+            }
             JNI_TRUE
         }
         Err(error) => {
@@ -1031,6 +1113,25 @@ pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_tunFailed(
     if let Some(app) = LOG_APP.get().cloned() {
         fail(&app, &text);
     }
+}
+
+/// Called by `AetherVpnService` for the notification readout. The counters are the same ones
+/// the Run screen sees, so the two readouts cannot drift apart. `[up, down]` in bytes, or an
+/// empty array if the counters cannot be read.
+#[no_mangle]
+pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_tunStats(
+    env: JNIEnv,
+    _class: JClass,
+) -> jlongArray {
+    let now = aether::stats::snapshot();
+    let values = [now.up as jlong, now.down as jlong];
+    let Ok(array) = env.new_long_array(values.len() as i32) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_long_array_region(&array, 0, &values).is_err() {
+        return std::ptr::null_mut();
+    }
+    array.into_raw()
 }
 
 /// Called by `MainActivity` when the Quick Settings tile asked for something. The action is

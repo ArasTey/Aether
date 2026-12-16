@@ -7,5 +7,6 @@
 -keep class aether.client.desktop.AetherTileService { *; }
 -keep class aether.client.desktop.AetherTileDialog { *; }
 -keep class aether.client.desktop.AetherQuickActions { *; }
+-keep class aether.client.desktop.AetherClipboard { *; }
 -keep class aether.client.desktop.MainActivity { *; }
 -keepclasseswithmembernames class * { native <methods>; }

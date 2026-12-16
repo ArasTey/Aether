@@ -1,6 +1,8 @@
 #![allow(clippy::needless_return)]
 
 mod binary;
+mod command;
+mod diagnostics;
 mod fields;
 mod tun;
 mod tunnel;
@@ -108,6 +110,87 @@ fn tunnel_status(app: AppHandle) -> tunnel::Status {
 #[tauri::command]
 fn tun_status(app: AppHandle) -> tun::TunStatus {
     tun::status(&app)
+}
+
+/// Turns a pasted `aether ...` line into the same settings the form edits. It changes
+/// nothing on disk and does not start the tunnel; the interface applies the result.
+#[tauri::command]
+fn apply_command(line: String) -> Result<command::Applied, String> {
+    command::apply(&line)
+}
+
+/// Copies text to the system clipboard. The web clipboard is gesture-gated and is refused
+/// inside the Android shell, so the platform clipboard is the reliable path; the web APIs
+/// remain only as a fallback.
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android::copy_to_clipboard(&text)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        copy_on_desktop(&text)
+    }
+}
+
+/// A bundled build has no console of its own, so every console helper it spawns would open a
+/// window over the interface and join a console session it does not belong to. Ask Windows for
+/// no console at all; elsewhere there is nothing to hide.
+#[cfg(windows)]
+fn no_console(command: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+fn no_console(command: &mut Command) -> &mut Command {
+    command
+}
+
+#[cfg(not(target_os = "android"))]
+fn copy_on_desktop(text: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    let mut last = String::from("no clipboard command is installed");
+    for (program, args) in candidates {
+        let spawned = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                last = format!("{program}: {error}");
+                continue;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(error) = stdin.write_all(text.as_bytes()) {
+                last = format!("{program}: {error}");
+                continue;
+            }
+        }
+        match child.wait() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => last = format!("{program} exited with {status}"),
+            Err(error) => last = format!("{program}: {error}"),
+        }
+    }
+    Err(format!("The clipboard is not available: {last}"))
 }
 
 /// The Quick Settings tile's request, once. Android keeps it until the interface is ready;
@@ -443,13 +526,16 @@ fn now_ms() -> u64 {
 pub fn run() {
     tauri::Builder::default()
         .manage(tunnel::AppState::default())
-        .setup(|_app| {
+        .setup(|app| {
+            // A bundled build has no console, so anything that goes wrong in the stop path has
+            // to be written down before it can be read.
+            diagnostics::install(app);
             // The engine logs to stderr, which an Android app does not have. Route it to
             // the activity log instead, and remember the handle the JNI bridge needs.
             #[cfg(target_os = "android")]
             {
                 android::install_logger();
-                android::attach(_app.handle().clone());
+                android::attach(app.handle().clone());
             }
             Ok(())
         })
@@ -460,6 +546,8 @@ pub fn run() {
             tunnel_status,
             binary_status,
             tun_status,
+            apply_command,
+            copy_text,
             take_quick_action,
             start_system_route,
             stop_system_route,
@@ -514,14 +602,11 @@ pub fn run() {
 /// for a running tunnel. Without a window the activity would stay blank.
 #[cfg(target_os = "android")]
 fn open_window(app: &AppHandle, activity_id: i32) {
-    let next = tauri::WebviewWindowBuilder::new(
-        app,
-        "main",
-        tauri::WebviewUrl::App("index.html".into()),
-    )
-    .title("Aether - Client")
-    .activity_id(activity_id)
-    .build();
+    let next =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("Aether - Client")
+            .activity_id(activity_id)
+            .build();
     if let Err(error) = next {
         log::error!("[window] the new activity could not be attached: {error}");
     }

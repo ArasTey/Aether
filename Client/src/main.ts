@@ -53,6 +53,13 @@ interface LogEvent {
   ts: number;
 }
 
+/** The fields a pasted `aether ...` command changed, and nothing it did not. */
+interface AppliedCommand {
+  values: Values;
+  changed: string[];
+  message: string | null;
+}
+
 interface BinaryInfo {
   found: boolean;
   path: string;
@@ -147,6 +154,7 @@ let tunSettle: number | null = null;
 const SYSTEM_STOP_NOTE = "Turning system traffic off with the tunnel.";
 let previewTimer = 0;
 let toastTimer = 0;
+let popupTimer = 0;
 
 const el = <T extends HTMLElement>(selector: string): T =>
   document.querySelector(selector) as T;
@@ -181,6 +189,24 @@ function toast(message: string): void {
   }, 3600);
 }
 
+// Android suppresses a heads-up notification while its own app is in front, so the tunnel
+// draws the popup itself when it first reaches "connected". It shows the same pair and
+// Disconnect as the notification, and hides itself after long enough to read and act.
+function showTunnelPopup(): void {
+  el<HTMLElement>("#tunnel-popup-status").textContent = "Connected";
+  el<HTMLElement>("#tunnel-popup-lamp").dataset.state = "connected";
+  el<HTMLElement>("#tunnel-popup-detail").textContent =
+    "Every app on this device is going through the tunnel.";
+  el<HTMLDivElement>("#tunnel-popup").hidden = false;
+  window.clearTimeout(popupTimer);
+  popupTimer = window.setTimeout(hideTunnelPopup, 12000);
+}
+
+function hideTunnelPopup(): void {
+  window.clearTimeout(popupTimer);
+  el<HTMLDivElement>("#tunnel-popup").hidden = true;
+}
+
 function note(message: string, tone: "info" | "error" = "info"): void {
   const node = el<HTMLParagraphElement>("#action-note");
   node.textContent = message;
@@ -190,6 +216,19 @@ function note(message: string, tone: "info" | "error" = "info"): void {
 
 function clearNote(): void {
   const node = el<HTMLParagraphElement>("#action-note");
+  node.hidden = true;
+  node.textContent = "";
+}
+
+function commandNote(message: string, tone: "info" | "error" = "info"): void {
+  const node = el<HTMLParagraphElement>("#command-note");
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearCommandNote(): void {
+  const node = el<HTMLParagraphElement>("#command-note");
   node.hidden = true;
   node.textContent = "";
 }
@@ -492,6 +531,35 @@ function onChange(id: string): void {
   schedulePreview();
 }
 
+// A pasted command writes through the same values the form uses, so the visible controls
+// have to follow. Rebuilding the views would work but would also drop the open disclosure
+// and the person's place, so only the changed controls are repainted.
+function syncField(id: string): void {
+  const field = fieldById(id);
+  if (!field) return;
+  const value = values[id] ?? field.default;
+
+  // Registration is rendered by the Engine view rather than by buildViews.
+  if (id === "register") {
+    const picker = document.getElementById("register-set") as HTMLSelectElement | null;
+    if (picker) picker.value = value;
+  }
+
+  const control = document.getElementById(`f-${id}`);
+  if (!control) return;
+
+  if (field.kind === "toggle") {
+    const box = control as HTMLInputElement;
+    const on = ["1", "true", "on", "yes"].includes(value.toLowerCase());
+    box.checked = on;
+    const word = box.parentElement?.querySelector(".switch-word");
+    if (word) word.textContent = on ? "On" : "Off";
+    return;
+  }
+
+  (control as HTMLInputElement | HTMLSelectElement).value = value;
+}
+
 
 function schedulePreview(): void {
   window.clearTimeout(previewTimer);
@@ -621,9 +689,19 @@ async function toggleTun(): Promise<void> {
 
 
 function renderState(state: TunnelState): void {
+  const wasConnected = phase === "connected";
   phase = state.phase;
   scanning = false;
   paintState(state.detail);
+
+  // The popup belongs to the moment the tunnel starts carrying traffic, not to every
+  // later update. Leaving "connected" closes it, so a stop from anywhere cannot leave it
+  // sitting over an idle screen.
+  if (phase === "connected" && !wasConnected) {
+    showTunnelPopup();
+  } else if (phase !== "connected") {
+    hideTunnelPopup();
+  }
 
   const running = !["stopped", "error"].includes(phase);
   el<HTMLButtonElement>("#start").disabled = running;
@@ -647,7 +725,9 @@ function paintState(detail?: string): void {
   let label = "Idle";
   let kind = "idle";
   if (phase === "starting") {
-    label = scanning ? "Scanning" : "Starting";
+    // Endpoint discovery can take a while, and the engine binds its proxy port before it has
+    // a route. Say so plainly instead of implying a working tunnel.
+    label = "Connecting";
     kind = scanning ? "scanning" : "starting";
   } else if (phase === "connected") {
     label = "Connected";
@@ -675,6 +755,12 @@ function applyStats(stats: StatsEvent): void {
   el<HTMLElement>("#down-rate").textContent = `${formatBytes(stats.downRate)}/s`;
   el<HTMLElement>("#up-rate").textContent = `${formatBytes(stats.upRate)}/s`;
   el<HTMLElement>("#uptime").textContent = stats.uptime;
+
+  // The popup is a second view of the same reading, never a second reading.
+  el<HTMLElement>("#tunnel-popup-down").textContent = stats.down;
+  el<HTMLElement>("#tunnel-popup-up").textContent = stats.up;
+  el<HTMLElement>("#tunnel-popup-down-rate").textContent = `${formatBytes(stats.downRate)}/s`;
+  el<HTMLElement>("#tunnel-popup-up-rate").textContent = `${formatBytes(stats.upRate)}/s`;
 }
 
 // The engine reports a running total every couple of seconds. Appending each line turned the
@@ -817,10 +903,48 @@ function applyDownload(progress: DownloadProgress): void {
 function bindActions(): void {
   el<HTMLButtonElement>("#start").addEventListener("click", () => void start());
   el<HTMLButtonElement>("#stop").addEventListener("click", () => void stop());
+  el<HTMLButtonElement>("#tunnel-popup-close").addEventListener("click", hideTunnelPopup);
+  el<HTMLButtonElement>("#tunnel-popup-open").addEventListener("click", () => {
+    hideTunnelPopup();
+    show("view-run");
+  });
+  el<HTMLButtonElement>("#tunnel-popup-disconnect").addEventListener("click", () => {
+    hideTunnelPopup();
+    void stop();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideTunnelPopup();
+  });
   el<HTMLButtonElement>("#check").addEventListener("click", () => void check());
   el<HTMLButtonElement>("#copy").addEventListener("click", () => void copyProxy());
   el<HTMLButtonElement>("#copy-env").addEventListener("click", () => void copyEnv());
+  el<HTMLButtonElement>("#copy-log").addEventListener("click", () => void copyLog());
   el<HTMLButtonElement>("#clear-log").addEventListener("click", () => clearLog());
+  el<HTMLButtonElement>("#command-apply").addEventListener("click", () => void applyCommand());
+  el<HTMLInputElement>("#command").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void applyCommand();
+    }
+  });
+
+  // The run view gives the log the rest of the window, which on a phone is less than the
+  // command line needs. Marking the body lets the stylesheet switch to a scrolling column
+  // while the block is open, and the block scrolls into view so it is not opened below the
+  // fold.
+  const command = document.querySelector<HTMLDetailsElement>("details.command-block");
+  command?.addEventListener("toggle", () => {
+    document.body.classList.toggle("command-open", command.open);
+    // The class changes the height of the view; scroll after that layout lands so the whole
+    // block, including Apply, ends up above the tab bar. `scrollIntoView` measures the
+    // collapsed block, which is why this scrolls the work area itself.
+    if (command.open) {
+      requestAnimationFrame(() => {
+        const work = command.closest<HTMLElement>(".work");
+        if (work) work.scrollTop = work.scrollHeight;
+      });
+    }
+  });
   el<HTMLButtonElement>("#download").addEventListener("click", () => void download());
   el<HTMLButtonElement>("#refresh-engine").addEventListener("click", () => void refreshEngine());
   el<HTMLButtonElement>("#open-data").addEventListener("click", () => void openData());
@@ -913,21 +1037,120 @@ async function check(): Promise<void> {
 
 async function copyProxy(): Promise<void> {
   const address = values.bind || "127.0.0.1:1819";
-  try {
-    await navigator.clipboard.writeText(address);
+  if (await writeClipboard(address)) {
     toast(`Copied ${address}`);
-  } catch {
+  } else {
     toast("The clipboard refused. Select the address and copy it by hand.");
   }
 }
 
 async function copyEnv(): Promise<void> {
   const text = el<HTMLPreElement>("#env-preview").textContent ?? "";
-  try {
-    await navigator.clipboard.writeText(text);
+  if (await writeClipboard(text)) {
     toast("Copied the engine environment.");
-  } catch {
+  } else {
     toast("The clipboard refused.");
+  }
+}
+
+/** The clipboard API needs a secure context; the selection fallback covers a plain webview. */
+async function writeClipboard(text: string): Promise<boolean> {
+  // The Android WebView refuses its own clipboard even for a plain tap, so the platform
+  // clipboard is written by the backend. The web APIs below then serve the demo and any
+  // host without that command.
+  try {
+    await invoke("copy_text", { text });
+    return true;
+  } catch {
+    // Fall through to the web clipboard.
+  }
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the selection method.
+  }
+
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+/** The activity log is plain text, so a whole copy is more useful than one line at a time. */
+async function copyLog(): Promise<void> {
+  const rows = [...document.querySelectorAll<HTMLElement>("#log .console-line")];
+  if (!rows.length) {
+    toast("The activity log is empty.");
+    return;
+  }
+
+  const text = rows
+    .map((row) => {
+      const time = row.querySelector("time")?.textContent?.trim() ?? "";
+      const body = row.querySelector("span")?.textContent ?? "";
+      return time ? `${time}  ${body}` : body;
+    })
+    .join("\n");
+
+  if (await writeClipboard(text)) {
+    toast(`Copied ${rows.length} log line${rows.length === 1 ? "" : "s"}.`);
+  } else {
+    toast("The clipboard refused. Select the log text and copy it by hand.");
+  }
+}
+
+/** A pasted `aether ...` line configures the same values the form edits. */
+async function applyCommand(): Promise<void> {
+  const input = el<HTMLInputElement>("#command");
+  const button = el<HTMLButtonElement>("#command-apply");
+  const line = input.value.trim();
+  clearCommandNote();
+  if (!line) {
+    commandNote("Type a command such as aether --masque --turbo -4.", "error");
+    return;
+  }
+
+  button.disabled = true;
+  button.textContent = "Applying";
+  try {
+    const result = await invoke<AppliedCommand>("apply_command", { line });
+    for (const [id, value] of Object.entries(result.values)) {
+      values[id] = value;
+      syncField(id);
+    }
+
+    const labels = result.changed.map((id) => fieldById(id)?.label ?? id);
+    if (labels.length) {
+      persist();
+      refreshProxy();
+      schedulePreview();
+      addLog("system", `Command applied: ${line}`, Date.now());
+      toast(`Applied ${labels.length} option${labels.length === 1 ? "" : "s"}.`);
+      input.value = "";
+    }
+
+    const applied = labels.length ? `Applied: ${labels.join(", ")}.` : "";
+    const message = [applied, result.message ?? ""].filter(Boolean).join(" ");
+    commandNote(message || "The command changed nothing.");
+  } catch (error) {
+    commandNote(String(error), "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Apply";
   }
 }
 

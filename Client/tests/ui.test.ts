@@ -33,6 +33,8 @@ const listeners = new Map<string, (event: { payload: unknown }) => void>();
 const tunState = { on: false };
 // A Quick Settings request waits in the backend until the interface takes it once.
 let nextQuickAction: string | null = null;
+// The platform clipboard is available on a real device; the demo host has none.
+let clipboardReady = false;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -93,6 +95,31 @@ vi.mock("@tauri-apps/api/core", () => ({
           cwd: "/tmp",
           error: null,
         };
+      case "apply_command": {
+        const line = (args as { line?: string }).line ?? "";
+        if (line.includes("--help")) {
+          return {
+            values: {},
+            changed: [],
+            message: "Paste the flags after `aether`.",
+          };
+        }
+        if (line.includes("--turbo")) {
+          return {
+            // A real command answers with the whole configuration: the defaults with the
+            // named flags laid over them. The mock keeps that shape so a test can prove an
+            // option the command does not name goes back to its default.
+            values: { scan: "turbo", ip: "v4", psiphon: "off", team: "" },
+            changed: ["scan"],
+            message: null,
+          };
+        }
+        throw "The engine has no option '--bad'.";
+      }
+      case "copy_text": {
+        if (!clipboardReady) throw "The clipboard is not available.";
+        return null;
+      }
       case "take_quick_action": {
         const action = nextQuickAction;
         nextQuickAction = null;
@@ -133,6 +160,7 @@ describe("the interface", () => {
     listeners.clear();
     tunState.on = false;
     nextQuickAction = null;
+    clipboardReady = false;
     localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.body.innerHTML = "";
@@ -368,6 +396,132 @@ describe("the interface", () => {
     expect(empty.textContent).toMatch(/No activity yet/);
   });
 
+  test("a pasted command fills the same controls the form uses", async () => {
+    await boot();
+
+    // A setting the command does not name is present before the paste and must return to
+    // its default, or a previous `--psiphon-only` would survive `--masque`.
+    const team = document.getElementById("f-team") as HTMLInputElement;
+    team.value = "acme";
+    team.dispatchEvent(new Event("input"));
+    const psiphon = document.getElementById("f-psiphon") as HTMLSelectElement;
+    psiphon.value = "only";
+    psiphon.dispatchEvent(new Event("change"));
+
+    const input = document.getElementById("command") as HTMLInputElement;
+    input.value = "aether --masque --turbo -4";
+    document.getElementById("command-apply")!.click();
+
+    await vi.waitFor(() => {
+      expect((document.getElementById("f-scan") as HTMLSelectElement).value).toBe("turbo");
+    });
+    expect((document.getElementById("f-ip") as HTMLSelectElement).value).toBe("v4");
+    expect(team.value).toBe("");
+    expect(psiphon.value).toBe("off");
+    expect(input.value).toBe("");
+
+    const note = document.getElementById("command-note") as HTMLParagraphElement;
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("Applied");
+
+    const stored = JSON.parse(localStorage.getItem("aetherclient.settings.v1") ?? "{}");
+    expect(stored.scan).toBe("turbo");
+    expect(stored.team).toBeUndefined();
+    expect(stored.psiphon).toBeUndefined();
+    expect(document.getElementById("log")!.textContent).toContain(
+      "Command applied: aether --masque --turbo -4",
+    );
+  });
+
+  test("a command that only reports leaves the form alone", async () => {
+    await boot();
+    const input = document.getElementById("command") as HTMLInputElement;
+    input.value = "aether --help";
+    document.getElementById("command-apply")!.click();
+
+    await vi.waitFor(() => {
+      const note = document.getElementById("command-note") as HTMLParagraphElement;
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toContain("Paste the flags");
+    });
+    expect((document.getElementById("f-scan") as HTMLSelectElement).value).toBe("balanced");
+  });
+
+  test("a command the engine refuses is reported in place", async () => {
+    await boot();
+    const input = document.getElementById("command") as HTMLInputElement;
+    input.value = "aether --bad";
+    document.getElementById("command-apply")!.click();
+
+    await vi.waitFor(() => {
+      const note = document.getElementById("command-note") as HTMLParagraphElement;
+      expect(note.dataset.tone).toBe("error");
+      expect(note.textContent).toContain("--bad");
+    });
+  });
+
+  test("opening the command line marks the body so the run view can scroll", async () => {
+    await boot();
+    const block = document.querySelector("details.command-block") as HTMLDetailsElement;
+    expect(block.open).toBe(false);
+    expect(document.body.classList.contains("command-open")).toBe(false);
+
+    block.open = true;
+    block.dispatchEvent(new Event("toggle"));
+    expect(document.body.classList.contains("command-open")).toBe(true);
+
+    block.open = false;
+    block.dispatchEvent(new Event("toggle"));
+    expect(document.body.classList.contains("command-open")).toBe(false);
+  });
+
+  test("the activity log copies as plain text", async () => {
+    const written: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          written.push(text);
+        },
+      },
+    });
+
+    await boot();
+    document.getElementById("copy-log")!.click();
+    await vi.waitFor(() => expect(written.length).toBe(1));
+    expect(written[0]).toContain("Aether - Client is ready.");
+
+    document.getElementById("clear-log")!.click();
+    document.getElementById("copy-log")!.click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("toast")!.textContent).toContain("empty");
+    });
+    expect(written.length).toBe(1);
+  });
+
+  test("the platform clipboard is the copy path where it exists", async () => {
+    clipboardReady = true;
+    const written: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          written.push(text);
+        },
+      },
+    });
+
+    await boot();
+    document.getElementById("copy-log")!.click();
+
+    await vi.waitFor(() => {
+      expect(document.getElementById("toast")!.textContent).toContain("Copied");
+    });
+    const call = invoked.find((entry) => entry.command === "copy_text")!;
+    expect((call.args as { text: string }).text).toContain("Aether - Client is ready.");
+    expect(written).toEqual([]);
+  });
+
   test("the readout shows totals and the live rate beside them", async () => {
     await boot();
     listeners.get("tunnel-stats")!({
@@ -413,6 +567,24 @@ describe("the interface", () => {
     });
     expect(document.getElementById("engine-version")!.textContent).toBe("2.5.0");
     expect(document.getElementById("engine-source")!.textContent).toBe("downloaded");
+  });
+
+  test("endpoint discovery reads as connecting, not connected", async () => {
+    await boot();
+    listeners.get("tunnel-state")!({
+      payload: { phase: "starting", detail: "Discovering a route…", since: 1 },
+    });
+    expect(document.getElementById("state-word")!.textContent).toBe("Connecting");
+
+    listeners.get("tunnel-log")!({
+      payload: { stream: "stderr", line: "[*] hunting for a gateway", ts: Date.now() },
+    });
+    expect(document.getElementById("state-word")!.textContent).toBe("Connecting");
+
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 2 },
+    });
+    expect(document.getElementById("state-word")!.textContent).toBe("Connected");
   });
 
   test("the Android build hides what only a desktop can do", async () => {

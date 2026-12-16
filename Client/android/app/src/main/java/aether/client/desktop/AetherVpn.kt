@@ -24,6 +24,14 @@ object AetherVpn {
 
     @JvmStatic
     fun start(context: Context, socksPort: Int): Boolean {
+        // The foreground notification is where Disconnect lives while the app is away, so
+        // ask for notification permission before the VPN consent prompt. Waiting here
+        // sequences the two system dialogs instead of stacking them.
+        val visible = MainActivity.current
+        if (visible != null && AetherNotifications.requestIfNeeded(visible)) {
+            return false
+        }
+
         val consent = try {
             VpnService.prepare(context)
         } catch (error: Exception) {

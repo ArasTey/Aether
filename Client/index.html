@@ -109,6 +109,7 @@
                   <input type="checkbox" id="follow" checked />
                   Follow
                 </label>
+                <button class="link" id="copy-log" type="button">Copy</button>
                 <button class="link" id="clear-log" type="button">Clear</button>
               </div>
             </div>
@@ -117,6 +118,29 @@
               No activity yet. Start the tunnel and the engine's lines appear here.
             </p>
           </section>
+
+          <details class="more command-block">
+            <summary>Command line</summary>
+            <div class="command-body">
+              <p class="field-help">
+                Paste the flags you would run with <code>aether</code>. The app fills the
+                form from its defaults, the way a fresh run would, and does not start the
+                tunnel.
+              </p>
+              <div class="command-row">
+                <input
+                  id="command"
+                  type="text"
+                  placeholder="aether --masque --turbo -4"
+                  spellcheck="false"
+                  autocomplete="off"
+                  autocapitalize="off"
+                />
+                <button class="btn" id="command-apply" type="button">Apply</button>
+              </div>
+              <p class="inline-note" id="command-note" role="status" hidden></p>
+            </div>
+          </details>
         </section>
 
         <section class="view" id="view-engine" aria-labelledby="h-engine" hidden>
@@ -214,6 +238,52 @@
           </section>
         </section>
       </main>
+    </div>
+
+    <!-- The tunnel's popup. Android suppresses a heads-up notification while its own app is
+         in front, so the interface draws the same card itself and leaves the system
+         notification for when the app is away. Both carry the live Down/Up pair and the
+         same Disconnect path. -->
+    <div
+      class="popup"
+      id="tunnel-popup"
+      role="dialog"
+      aria-labelledby="tunnel-popup-title"
+      hidden
+    >
+      <div class="popup-head">
+        <span class="lamp" id="tunnel-popup-lamp" data-state="connected" aria-hidden="true"></span>
+        <h2 id="tunnel-popup-title">Tunnel</h2>
+        <p class="popup-status" id="tunnel-popup-status">Connected</p>
+        <button class="popup-close" id="tunnel-popup-close" type="button" aria-label="Dismiss">
+          &times;
+        </button>
+      </div>
+      <p class="popup-detail" id="tunnel-popup-detail">
+        Every app on this device is going through the tunnel.
+      </p>
+      <dl class="popup-readout">
+        <div>
+          <dt>Down</dt>
+          <dd>
+            <span id="tunnel-popup-down">0 B</span>
+            <span class="rate" id="tunnel-popup-down-rate">0 B/s</span>
+          </dd>
+        </div>
+        <div>
+          <dt>Up</dt>
+          <dd>
+            <span id="tunnel-popup-up">0 B</span>
+            <span class="rate" id="tunnel-popup-up-rate">0 B/s</span>
+          </dd>
+        </div>
+      </dl>
+      <div class="popup-actions">
+        <button class="btn" id="tunnel-popup-open" type="button">Open controls</button>
+        <button class="btn btn-primary" id="tunnel-popup-disconnect" type="button">
+          Disconnect
+        </button>
+      </div>
     </div>
 
     <div class="toast" id="toast" role="status" hidden></div>

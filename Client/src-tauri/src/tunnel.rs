@@ -5,7 +5,7 @@
 //! child-process half of this module is unused there. `android.rs` owns that platform.
 #![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -17,6 +17,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::binary;
 use crate::fields::{self, Settings};
 
+/// How long the engine gets to leave on its own before the monitor forces it. Windows has no
+/// signal to send, so the request is a system call that may not reach a program without a
+/// console; three seconds is short enough to stay under the interface's patience.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
 pub struct Runner {
     child: Child,
     pid: u32,
@@ -24,6 +29,8 @@ pub struct Runner {
     started: Instant,
     stop_requested: bool,
     stop_at: Option<Instant>,
+    /// A forced stop was already asked for, so the monitor does not repeat it every tick.
+    forced: bool,
     connected: bool,
     last_up: String,
     last_down: String,
@@ -162,6 +169,10 @@ fn start_desktop(
         command.process_group(0);
     }
 
+    // The engine is a console program, but this is a windowed app: without this, Windows
+    // gives it a console window of its own for the whole session.
+    let _ = crate::no_console(&mut command);
+
     let mut child = command.spawn().map_err(|error| {
         format!(
             "Could not start {}: {error}. If macOS blocked it, remove the quarantine flag or \
@@ -184,6 +195,7 @@ fn start_desktop(
             started: Instant::now(),
             stop_requested: false,
             stop_at: None,
+            forced: false,
             connected: false,
             last_up: String::new(),
             last_down: String::new(),
@@ -249,7 +261,10 @@ fn stop_desktop(app: &AppHandle) -> Result<(), String> {
     };
 
     set_status(app, "stopping", "Closing the tunnel cleanly…");
-    signal_stop(pid);
+    crate::diagnostics::note(format!("stop: asking process {pid} to close"));
+    // Stopping is a request to the system on Windows, not a signal, so it costs a process
+    // launch and a wait. Neither belongs on the thread that is answering the interface.
+    std::thread::spawn(move || signal_stop(pid));
     Ok(())
 }
 
@@ -300,13 +315,19 @@ pub fn shutdown(app: &AppHandle) {
 
 #[cfg(not(target_os = "android"))]
 fn shutdown_desktop(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let Ok(mut guard) = state.runner.lock() else {
+    let runner = {
+        let state = app.state::<AppState>();
+        let Ok(mut guard) = state.runner.lock() else {
+            return;
+        };
+        // The lock is only for the handover. Waiting for the engine while holding it would
+        // stall every status read, including the one the interface makes as it closes.
+        guard.take()
+    };
+    let Some(mut runner) = runner else {
         return;
     };
-    let Some(mut runner) = guard.take() else {
-        return;
-    };
+    crate::diagnostics::note("shutdown: closing the engine");
     signal_stop(runner.pid);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -315,7 +336,7 @@ fn shutdown_desktop(app: &AppHandle) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    force_kill(&mut runner);
+    force_kill(runner.pid);
     let _ = runner.child.wait();
 }
 
@@ -380,6 +401,9 @@ enum Poll {
     Gone,
     Exited { requested: bool, code: Option<i32> },
     Running(Snapshot),
+    /// The engine ignored the first request. The caller forces it from outside the lock,
+    /// because that is another process launch and must not hold up a status read.
+    Overdue { pid: u32 },
 }
 
 struct Snapshot {
@@ -412,16 +436,17 @@ fn poll(app: &AppHandle) -> Poll {
             Poll::Exited { requested, code }
         }
         Ok(None) => {
-            if runner.stop_requested {
+            if runner.stop_requested && !runner.forced {
                 if runner.stop_at.is_none() {
                     runner.stop_at = Some(Instant::now());
                 }
                 if runner
                     .stop_at
-                    .map(|at| at.elapsed() >= Duration::from_secs(5))
+                    .map(|at| at.elapsed() >= STOP_GRACE)
                     .unwrap_or(false)
                 {
-                    force_kill(runner);
+                    runner.forced = true;
+                    return Poll::Overdue { pid: runner.pid };
                 }
             }
             Poll::Running(Snapshot {
@@ -463,6 +488,9 @@ fn spawn_monitor(app: AppHandle) {
             match poll(&app) {
                 Poll::Gone => break,
                 Poll::Exited { requested, code } => {
+                    crate::diagnostics::note(format!(
+                        "stop: engine exited (requested {requested}, code {code:?})"
+                    ));
                     crate::tun::stop_quiet(&app);
                     if requested {
                         set_status(&app, "stopped", "Disconnected. Nothing is proxied.");
@@ -483,6 +511,10 @@ fn spawn_monitor(app: AppHandle) {
                         serde_json::json!({ "code": code, "requested": requested }),
                     );
                     break;
+                }
+                Poll::Overdue { pid } => {
+                    crate::diagnostics::note(format!("stop: forcing process {pid}"));
+                    force_kill(pid);
                 }
                 Poll::Running(snapshot) => {
                     if last_probe.elapsed() >= Duration::from_secs(1) {
@@ -543,15 +575,36 @@ fn mark_connected(app: &AppHandle) {
 }
 
 fn probe(addr: SocketAddr) -> bool {
-    let target = if addr.ip().is_unspecified() {
+    socks_answers(addr)
+}
+
+/// Whether a SOCKS5 server on `addr` accepts a greeting. The engine binds its listener before
+/// it has a route, so a TCP connect succeeds while discovery is still running and proves
+/// nothing. Only a server that has taken the listener answers, which happens once the tunnel
+/// reaches a gateway.
+pub(crate) fn socks_answers(addr: SocketAddr) -> bool {
+    let target = loopback(addr);
+    let Ok(mut stream) = TcpStream::connect_timeout(&target, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 2];
+    matches!(stream.read_exact(&mut reply), Ok(())) && reply == [0x05, 0x00]
+}
+
+fn loopback(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
         match addr {
             SocketAddr::V4(value) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), value.port()),
             SocketAddr::V6(value) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), value.port()),
         }
     } else {
         addr
-    };
-    TcpStream::connect_timeout(&target, Duration::from_millis(500)).is_ok()
+    }
 }
 
 fn display_socks(addr: SocketAddr) -> String {
@@ -566,10 +619,24 @@ fn display_socks(addr: SocketAddr) -> String {
 }
 
 pub(crate) fn set_status(app: &AppHandle, phase: &str, detail: &str) {
+    update_status(app, None, phase, detail);
+}
+
+/// Like [`set_status`], but only while the status is still `expected`. A background readiness
+/// watcher uses this so it cannot overwrite a stop or an error that landed while it was checking.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn set_status_if(app: &AppHandle, expected: &str, phase: &str, detail: &str) {
+    update_status(app, Some(expected), phase, detail);
+}
+
+fn update_status(app: &AppHandle, expected: Option<&str>, phase: &str, detail: &str) {
     let state = app.state::<AppState>();
     let Ok(mut guard) = state.status.lock() else {
         return;
     };
+    if expected.is_some_and(|expected| guard.phase != expected) {
+        return;
+    }
     if guard.phase == phase && guard.detail == detail {
         return;
     }
@@ -647,25 +714,33 @@ fn signal_stop(pid: u32) {
 
 #[cfg(windows)]
 fn signal_stop(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
+    // A child with no console cannot be sent Ctrl+C, so the request goes to the system.
+    // `/T` takes the transports the engine started along with it.
+    let mut command = Command::new("taskkill");
+    command.args(["/PID", &pid.to_string(), "/T"]);
+    let _ = crate::no_console(&mut command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
 #[cfg(unix)]
-fn force_kill(runner: &mut Runner) {
+fn force_kill(pid: u32) {
     unsafe {
-        libc::kill(-(runner.pid as i32), libc::SIGKILL);
+        libc::kill(-(pid as i32), libc::SIGKILL);
     }
-    let _ = runner.child.kill();
 }
 
 #[cfg(windows)]
-fn force_kill(runner: &mut Runner) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &runner.pid.to_string(), "/T", "/F"])
+fn force_kill(pid: u32) {
+    let mut command = Command::new("taskkill");
+    command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    let _ = crate::no_console(&mut command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
-    let _ = runner.child.kill();
 }
 
 fn now_ms() -> u64 {
@@ -682,10 +757,7 @@ mod tests {
     #[test]
     fn the_engine_line_is_split_into_totals() {
         let line = "[=] up 70 B down 1.1 KiB uptime 00:01:02";
-        assert_eq!(
-            parse_stats(line),
-            Some(("70 B", "1.1 KiB", "00:01:02"))
-        );
+        assert_eq!(parse_stats(line), Some(("70 B", "1.1 KiB", "00:01:02")));
         assert_eq!(parse_bytes("1.1 KiB"), 1126);
     }
 
@@ -703,5 +775,27 @@ mod tests {
         assert_eq!(format_uptime(0), "00:00:00");
         assert_eq!(format_uptime(3_661), "01:01:01");
         assert_eq!(format_uptime(90_061), "1d 01:01:01");
+    }
+
+    #[test]
+    fn a_bound_but_unserved_listener_is_not_connected() {
+        // The engine binds this port before it has a route; a TCP connect alone would pass.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(!socks_answers(addr));
+    }
+
+    #[test]
+    fn a_listener_that_answers_the_greeting_is_connected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut greeting = [0u8; 3];
+                let _ = sock.read_exact(&mut greeting);
+                let _ = sock.write_all(&[0x05, 0x00]);
+            }
+        });
+        assert!(socks_answers(addr));
     }
 }

@@ -18,6 +18,24 @@
     <string name="aether_quick_open">Open Aether</string>
     <string name="aether_quick_close">Close</string>
 
+    <!-- The tunnel notification. Its readout is the same pair the Run screen shows, so the
+         notification keeps the app's words: Down, Up, Connected, Disconnect. -->
+    <string name="aether_notif_channel">Tunnel</string>
+    <string name="aether_notif_channel_desc">The live tunnel readout and the disconnect control.</string>
+    <string name="aether_notif_channel_quiet">Tunnel, starting</string>
+    <string name="aether_notif_channel_quiet_desc">The quiet readout shown while the tunnel is being opened.</string>
+    <string name="aether_notif_content_title">Aether tunnel</string>
+    <string name="aether_notif_connecting">Connecting</string>
+    <string name="aether_notif_detail_connected">Connected for %1$s</string>
+    <string name="aether_notif_detail_connecting">Opening the tunnel…</string>
+    <string name="aether_notif_down">Down</string>
+    <string name="aether_notif_up">Up</string>
+    <string name="aether_notif_rate">%1$s/s</string>
+    <string name="aether_notif_summary">Down %1$s, up %2$s</string>
+    <!-- The popup is narrower than the shade once the Disconnect button takes its share, so
+         the pair stacks there instead of trailing off into an ellipsis. -->
+    <string name="aether_notif_pair">Down %1$s\nUp %2$s</string>
+
     <!-- Buttons carry the interface's button language: 36dp tall, 13sp medium, a 2dp
          corner and a single hairline border. The colour lists in res/color supply the
          pressed and disabled states, so a press reads the same as it does in the app. -->
