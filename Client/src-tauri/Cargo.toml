@@ -10,9 +10,15 @@ license = "AGPL-3.0-only"
 # the interface test. Naming the real one keeps bundling unambiguous.
 default-run = "aether-client"
 
+# Android's Auto check runs one engine helper per candidate. It is opt-in so desktop
+# builds, and in particular Tauri's universal macOS bundle, do not try to ship it.
+[features]
+android-engine = []
+
 [[bin]]
 name = "aether-engine"
 path = "src/bin/aether-engine.rs"
+required-features = ["android-engine"]
 
 [lib]
 name = "aether_client_lib"

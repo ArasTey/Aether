@@ -128,6 +128,7 @@ for abi in "${abis[@]}"; do
     cargo build \
       --manifest-path "$client/src-tauri/Cargo.toml" \
       --bin aether-engine \
+      --features android-engine \
       --target "$target" \
       "${profile_flag[@]}"
 
