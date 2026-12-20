@@ -63,6 +63,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -625,6 +629,7 @@ body.command-open #view-run .console {
 input[type="text"],
 input[type="number"],
 input[type="password"],
+input[type="search"],
 select {
   width: 100%;
   min-height: 34px;
@@ -840,6 +845,214 @@ input[type="checkbox"]:checked::after {
   border-left-color: var(--bad);
 }
 
+/* Per-app routing: the mode picker, the installed-app list and the local proxy readout
+   for apps that skip the VPN on Android or the tunnel on desktop. */
+.routing-apps-actions {
+  flex-wrap: wrap;
+}
+
+.routing-picker {
+  margin: 0 0 calc(var(--step) * 4);
+  padding: 12px;
+  border: 1px solid var(--rule);
+  background: var(--field-bg);
+}
+
+.routing-search-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+#routing-search {
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.app-list {
+  max-height: 280px;
+  overflow-y: auto;
+  margin-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.app-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--rule);
+  cursor: pointer;
+}
+
+.app-row input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+.app-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.app-name {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.app-package {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.routing-proxy {
+  margin-top: calc(var(--step) * 3);
+  padding: 10px 12px;
+  border-left: 2px solid var(--accent);
+  background: var(--accent-wash);
+}
+
+.routing-proxy .block-help {
+  margin-bottom: 8px;
+}
+
+.routing-address {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.routing-address code {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+/* Auto check: one row per connection method, its badge and the command when it works. */
+.auto-check-hint {
+  margin-bottom: calc(var(--step) * 4);
+}
+
+.auto-check-progress {
+  margin-bottom: calc(var(--step) * 4);
+}
+
+.check-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.check-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.check-row[data-state="running"] {
+  padding-left: 10px;
+  border-left: 2px solid var(--accent);
+}
+
+.check-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.check-label {
+  font-weight: 500;
+}
+
+.check-badge {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-2);
+}
+
+.check-row[data-state="running"] .check-badge {
+  color: var(--accent);
+}
+
+.check-row[data-state="ok"] .check-badge {
+  color: var(--ok);
+}
+
+.check-row[data-state="failed"] .check-badge {
+  color: var(--bad);
+}
+
+.check-detail {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.check-meta {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.check-command {
+  display: block;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  background: var(--field-bg);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.auto-result {
+  margin-top: calc(var(--step) * 6);
+  padding-top: calc(var(--step) * 4);
+  border-top: 1px solid var(--rule);
+}
+
+.auto-result h3 {
+  margin-bottom: 6px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-2);
+}
+
+.command-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  background: var(--field-bg);
+}
+
+.command-item code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .toast {
   position: fixed;
   right: 24px;
@@ -1038,6 +1251,7 @@ input[type="checkbox"]:checked::after {
   input[type="text"],
   input[type="number"],
   input[type="password"],
+  input[type="search"],
   select {
     min-height: 44px;
   }
@@ -1182,6 +1396,38 @@ body.android .topbar {
 
 body.android .topbar-state {
   font-size: 12px;
+}
+
+/* On a phone the run view is a scrolling column, not a fixed-height flex box: the log
+   keeps its own scrollable box and the command line follows below it. Letting the log
+   flex to fill the run view made it collapse to nothing when the routing block was
+   showing, which pushed the log and the command line off the bottom of the page. */
+body.android #view-run:not([hidden]) {
+  flex: 0 0 auto;
+  min-height: auto;
+}
+
+body.android #view-run .console-block {
+  flex: 0 0 auto;
+  min-height: auto;
+}
+
+body.android #view-run .console {
+  flex: 0 0 auto;
+  height: 232px;
+  min-height: 232px;
+}
+
+/* Tighten the stacked blocks on a phone: the readout already closes with a hairline, so
+   the block's full desktop gap left an empty band between EXIT and the next section. */
+body.android .view > .readout + .block {
+  margin-top: calc(var(--step) * 3);
+  padding-top: calc(var(--step) * 3);
+}
+
+body.android .view > .block + .block {
+  margin-top: calc(var(--step) * 4);
+  padding-top: calc(var(--step) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {

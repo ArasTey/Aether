@@ -18,11 +18,21 @@ at.
 - Starts a local SOCKS5 proxy and proves it works by sending a real request
   through it.
 - Can route the whole system through that proxy with a TUN interface, for apps
-  that do not know what a SOCKS5 proxy is.
+  that do not know what a SOCKS5 proxy is, with **Per-app routing** to send only
+  selected apps through the tunnel or let selected apps bypass it.
+- Runs an **Auto check** tab next to **Connections** that tests all six
+  connection methods at once in separate child processes on separate local
+  ports and reports the working `aether ...` command.
 - Exposes **every option the engine accepts**, including the ones that only
   exist as environment variables.
 - Shows the engine's own log lines, live counters, and a state you can read from
   across the room instead of guessing.
+- On macOS, Windows and Linux, a tray icon shows the tunnel state and live rates
+  with Connect, Disconnect, Open and Quit. Closing the window while the tunnel is
+  live hides it to the tray instead of taking the tunnel down; Quit stops it
+  cleanly.
+- **Copy** uses the native clipboard on macOS, Windows and Linux (Wayland or the
+  X11 helper), without opening console windows or freezing the interface.
 
 ## Requirements
 
@@ -90,12 +100,25 @@ it is, a SOCKS5 proxy; the client adds a TUN front end beside it.
 - A pinned **sing-box** release opens a virtual interface, takes the default
   route, and hands every connection to `127.0.0.1:<bind port>`.
 - The switch only works while the tunnel is connected, and it turns itself off
-  when the tunnel stops, when the window closes, or when the client process
-  disappears.
+  when the tunnel stops, when the client quits, or when the client process
+  disappears. On macOS, Windows and Linux, closing a live window hides it to the
+  tray so both the tunnel and the system route keep running until Disconnect or
+  Quit.
 - The engine's own process is routed directly, so its path to the network cannot
   loop back into the interface it feeds. Local networks stay direct too.
 - DNS is resolved through the tunnel (DNS over HTTPS via the proxy), not by the
   local resolver.
+- **Per-app routing** is applied when System traffic turns on. The picker lists
+  installed apps as process names: macOS reads each bundle's `CFBundleExecutable`
+  and nested helper/XPC executables, Windows resolves Start Menu shortcuts to
+  their `.exe` basenames, and Linux reads `.desktop` `Exec=` entries (including
+  Flatpak). `only` routes just the selected processes through the proxy and leaves
+  the rest, and their DNS, direct; `except` sends the selected processes and
+  their DNS direct while the rest stay proxied. The engine always stays direct.
+- **Auto check** runs each connection method in its own child process with its
+  own `AETHER_*` environment, identity-file copies, and a free loopback port.
+  It refuses to start while the tunnel or System traffic is active, and starting
+  the tunnel or System traffic refuses while a check is running.
 - Taking the default route needs root. On macOS the client uses
   `osascript ... with administrator privileges`, on Linux `pkexec`, on Windows
   an elevated PowerShell. The password is asked once, when the mode turns on.
@@ -124,8 +147,15 @@ VPN rather than a SOCKS proxy:
 - The engine is compiled **into** the app and runs in-process, so there is no
   download and no separate binary.
 - Pressing **Start tunnel** asks Android for VPN consent, then hands the tun
-  descriptor to a small userspace TCP/IP bridge. Every app on the phone follows
-  it, without configuring a proxy.
+  descriptor to a small userspace TCP/IP bridge. By default every app on the
+  phone follows it, without configuring a proxy; **Per-app routing** can instead
+  send only selected apps through the VPN, or let selected apps bypass it and
+  use Aether's local SOCKS5 proxy.
+- An **Auto check** tab next to **Connections** tests all six connection
+  methods at once in separate child processes on separate local ports, checks
+  each with a real HTTPS request through its own proxy, and reports the
+  working `aether ...` command. It runs only when started, and not while the
+  VPN is up.
 - Aether excludes its own package from the VPN, so the engine's connection to
   the network does not loop back through the interface it feeds.
 - The Setup/Engine screen and the desktop-only **System traffic** switch are
@@ -141,7 +171,7 @@ generated Tauri project by `npm run android:prepare`; see
 
 ```bash
 npm run android:init       # once, creates src-tauri/gen/android
-npm run android:prepare    # apply the overlay
+AETHER_ABIS=arm64-v8a npm run android:prepare    # overlay + arm64 Auto check helper
 npm run android -- --target aarch64
 ```
 
@@ -154,8 +184,9 @@ help text.
 
 | # | Section | What lives there |
 | --- | --- | --- |
-| 01 | Tunnel | Start, stop, route check, live totals and rate, proxy address, engine log (copy or clear), a collapsed command line |
+| 01 | Tunnel | Start, stop, route check, live totals and rate, proxy address, per-app routing, engine log (copy or clear), a collapsed command line |
 | 02 | Connection | Listen addresses, address family, counters, exit-country policy, reconnect, firewall mark |
+| 02a | Auto check | Test every connection method at once and copy the working command |
 | 03 | Protocol | Carrier, MASQUE transport, forced peers, gool and double-hop endpoints |
 | 04 | Scan | Scan depth and obfuscation profile |
 | 05 | MASQUE | Opener, server name, handshake relay, DNS, fragmentation, data check and timings |

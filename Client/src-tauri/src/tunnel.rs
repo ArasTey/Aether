@@ -98,17 +98,21 @@ pub fn start(
     app: &AppHandle,
     settings: &Settings,
     binary_path: Option<&str>,
+    routing: Option<&crate::VpnRouting>,
 ) -> Result<(), String> {
     // Android has no child process to spawn: the engine is linked into the app and the
     // system VPN carries the traffic. `binary_path` is a desktop concept and is ignored.
     #[cfg(target_os = "android")]
     {
         let _ = binary_path;
-        return crate::android::start(app, settings);
+        return crate::android::start(app, settings, routing.cloned().unwrap_or_default());
     }
 
     #[cfg(not(target_os = "android"))]
-    start_desktop(app, settings, binary_path)
+    {
+        let _ = routing;
+        start_desktop(app, settings, binary_path)
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -117,6 +121,21 @@ fn start_desktop(
     settings: &Settings,
     binary_path: Option<&str>,
 ) -> Result<(), String> {
+    // Held for the whole start so an automatic check cannot slip in while the child is
+    // being claimed; Auto check takes the same gate before it claims its own flag.
+    let _gate = crate::START_GATE
+        .lock()
+        .map_err(|_| "Internal state error.".to_string())?;
+    if crate::auto_check::is_active() {
+        return Err("A connection check is running. Stop it before starting the tunnel.".into());
+    }
+    if crate::tun::status(app).active || crate::tun::is_busy() {
+        return Err(
+            "System traffic is routed through the current tunnel. Turn that off before you \
+             start another tunnel."
+                .into(),
+        );
+    }
     {
         let state = app.state::<AppState>();
         let mut guard = state.runner.lock().map_err(|_| "Internal state error.")?;
@@ -399,11 +418,16 @@ fn inspect_line(app: &AppHandle, line: &str) {
 
 enum Poll {
     Gone,
-    Exited { requested: bool, code: Option<i32> },
+    Exited {
+        requested: bool,
+        code: Option<i32>,
+    },
     Running(Snapshot),
     /// The engine ignored the first request. The caller forces it from outside the lock,
     /// because that is another process launch and must not hold up a status read.
-    Overdue { pid: u32 },
+    Overdue {
+        pid: u32,
+    },
 }
 
 struct Snapshot {
@@ -536,20 +560,33 @@ fn spawn_monitor(app: AppHandle) {
 
                     if last_tick.elapsed() >= Duration::from_secs(1) {
                         last_tick = Instant::now();
+                        let up = if snapshot.up.is_empty() {
+                            "0 B".into()
+                        } else {
+                            snapshot.up
+                        };
+                        let down = if snapshot.down.is_empty() {
+                            "0 B".into()
+                        } else {
+                            snapshot.down
+                        };
+                        let uptime = format_uptime(snapshot.uptime.as_secs());
+                        #[cfg(not(target_os = "android"))]
+                        crate::tray::sync_stats(
+                            &app,
+                            &uptime,
+                            &down,
+                            &up,
+                            snapshot.down_rate,
+                            snapshot.up_rate,
+                            snapshot.connected && !snapshot.stopping,
+                        );
                         let _ = app.emit(
                             "tunnel-stats",
                             StatsEvent {
-                                up: if snapshot.up.is_empty() {
-                                    "0 B".into()
-                                } else {
-                                    snapshot.up
-                                },
-                                down: if snapshot.down.is_empty() {
-                                    "0 B".into()
-                                } else {
-                                    snapshot.down
-                                },
-                                uptime: format_uptime(snapshot.uptime.as_secs()),
+                                up,
+                                down,
+                                uptime,
                                 uptime_secs: snapshot.uptime.as_secs(),
                                 up_bytes: snapshot.up_bytes,
                                 down_bytes: snapshot.down_bytes,
@@ -648,6 +685,8 @@ fn update_status(app: &AppHandle, expected: Option<&str>, phase: &str, detail: &
     let event = guard.clone();
     drop(guard);
     let _ = app.emit("tunnel-state", event);
+    #[cfg(not(target_os = "android"))]
+    crate::tray::sync(app);
 }
 
 fn parse_stats(line: &str) -> Option<(&str, &str, &str)> {

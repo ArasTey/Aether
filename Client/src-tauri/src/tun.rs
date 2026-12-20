@@ -44,6 +44,9 @@ const TUN_MTU: u32 = 9000;
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(180);
 
 static TUN_BUSY: AtomicBool = AtomicBool::new(false);
+/// The per-app description for the bridge that is currently running, so the status readout
+/// matches the mode it was launched with.
+static ACTIVE_ROUTING: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,19 +138,96 @@ fn proxy_address(addr: SocketAddr) -> (String, u16) {
     (host, addr.port())
 }
 
-fn config(socks: SocketAddr, engine: &Path) -> serde_json::Value {
+fn config(
+    socks: SocketAddr,
+    engine: &Path,
+    routing: &crate::apps::SplitRouting,
+) -> serde_json::Value {
     let (host, port) = proxy_address(socks);
     let engine_path = engine.display().to_string();
+    let names = if routing.mode == crate::apps::ROUTING_ALL {
+        Vec::new()
+    } else {
+        crate::apps::route_process_names(&routing.apps)
+    };
 
-    serde_json::json!({
-        "log": { "level": "warn", "timestamp": true },
-        "dns": {
+    let mut rules = vec![
+        // Sniffing identifies the protocol of each connection before routing it.
+        serde_json::json!({ "action": "sniff" }),
+        // The engine keeps its own path to the network. Routing its packets back into
+        // the tunnel would send every connection around a loop.
+        serde_json::json!({
+            "process_path": [engine_path],
+            "action": "route",
+            "outbound": "direct"
+        }),
+        serde_json::json!({
+            "process_name": ["aether", "aether.exe"],
+            "action": "route",
+            "outbound": "direct"
+        }),
+        // Local networks stay reachable, and loopback never enters the tunnel.
+        serde_json::json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }),
+    ];
+    let mut dns_rules: Vec<serde_json::Value> = Vec::new();
+    let route_final;
+    let dns_final;
+
+    if names.is_empty() {
+        route_final = "proxy";
+        dns_final = "remote";
+    } else if routing.mode == crate::apps::ROUTING_ONLY {
+        // Only the chosen apps enter the tunnel; every other app, and its DNS, stays direct.
+        rules.push(serde_json::json!({
+            "process_name": names,
+            "action": "route",
+            "outbound": "proxy"
+        }));
+        dns_rules.push(serde_json::json!({
+            "process_name": names,
+            "action": "route",
+            "server": "remote"
+        }));
+        route_final = "direct";
+        dns_final = "local";
+    } else {
+        // The chosen apps skip the tunnel and resolve DNS locally; everything else is proxied.
+        rules.push(serde_json::json!({
+            "process_name": names,
+            "action": "route",
+            "outbound": "direct"
+        }));
+        dns_rules.push(serde_json::json!({
+            "process_name": names,
+            "action": "route",
+            "server": "local"
+        }));
+        route_final = "proxy";
+        dns_final = "remote";
+    }
+
+    let dns = if dns_rules.is_empty() {
+        serde_json::json!({
             "servers": [
                 { "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" },
                 { "type": "local", "tag": "local" }
             ],
-            "final": "remote"
-        },
+            "final": dns_final
+        })
+    } else {
+        serde_json::json!({
+            "servers": [
+                { "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" },
+                { "type": "local", "tag": "local" }
+            ],
+            "rules": dns_rules,
+            "final": dns_final
+        })
+    };
+
+    serde_json::json!({
+        "log": { "level": "warn", "timestamp": true },
+        "dns": dns,
         "inbounds": [
             {
                 "type": "tun",
@@ -170,17 +250,8 @@ fn config(socks: SocketAddr, engine: &Path) -> serde_json::Value {
             { "type": "direct", "tag": "direct" }
         ],
         "route": {
-            "rules": [
-                // Sniffing identifies the protocol of each connection before routing it.
-                { "action": "sniff" },
-                // The engine keeps its own path to the network. Routing its packets back into
-                // the tunnel would send every connection around a loop.
-                { "process_path": [engine_path], "action": "route", "outbound": "direct" },
-                { "process_name": ["aether", "aether.exe"], "action": "route", "outbound": "direct" },
-                // Local networks stay reachable, and loopback never enters the tunnel.
-                { "ip_is_private": true, "action": "route", "outbound": "direct" }
-            ],
-            "final": "proxy",
+            "rules": rules,
+            "final": route_final,
             "default_domain_resolver": "local",
             "auto_detect_interface": true
         }
@@ -221,7 +292,13 @@ pub fn status(app: &AppHandle) -> TunStatus {
         }
         Some(_) => (
             true,
-            "Every app uses the tunnel. Local networks stay direct.".to_string(),
+            ACTIVE_ROUTING
+                .lock()
+                .ok()
+                .and_then(|detail| detail.clone())
+                .unwrap_or_else(|| {
+                    "Every app uses the tunnel. Local networks stay direct.".to_string()
+                }),
         ),
         None => (
             false,
@@ -317,13 +394,35 @@ fn running_pid(dir: &Path) -> Option<u32> {
     }
 }
 
+/// Whether a system-routing change is already in progress, including a pending administrator
+/// prompt. Auto check consults this so it cannot start while the bridge is being claimed.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn is_busy() -> bool {
+    TUN_BUSY.load(Ordering::SeqCst)
+}
+
 /// Turn system routing on. The engine has to be up, because the tunnel is the only way out.
 pub async fn start(
     app: &AppHandle,
     settings: &fields::Settings,
     binary_path: Option<&str>,
+    routing: Option<&crate::VpnRouting>,
 ) -> Result<TunStatus, String> {
-    let _guard = Busy::acquire()?;
+    let choice = routing.cloned().unwrap_or_default();
+    let split = crate::apps::normalize_routing(&choice)?;
+    // Claim the routing change while holding the shared start gate so an automatic check
+    // cannot start between the "is a check running?" test and the claim.
+    let _guard = {
+        let _gate = crate::START_GATE
+            .lock()
+            .map_err(|_| "Internal state error.".to_string())?;
+        if crate::auto_check::is_active() {
+            return Err(
+                "A connection check is running. Stop it before changing system routing.".into(),
+            );
+        }
+        Busy::acquire()?
+    };
 
     if !supported() {
         return Err(format!(
@@ -356,7 +455,7 @@ pub async fn start(
     emit(app, "Checking the bridge");
     let bridge = ensure_installed(app, &dir).await?;
 
-    let document = config(socks, &engine.path);
+    let document = config(socks, &engine.path, &split);
     let text = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("Could not write the bridge configuration: {error}"))?;
     let cfg = config_path(&dir);
@@ -370,17 +469,54 @@ pub async fn start(
     let log = log_path(&dir);
     let _ = fs::write(&log, b"");
 
+    if let Ok(mut detail) = ACTIVE_ROUTING.lock() {
+        *detail = Some(routing_detail(&split));
+    }
+
     emit(app, "Waiting for your permission");
     // The password dialog and the first two seconds of the bridge are blocking work.
     let dir_for_task = dir.clone();
     let app_for_task = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         launch_supervisor(&dir_for_task)?;
         emit(&app_for_task, "Starting the bridge");
         wait_until_running(&app_for_task, &dir_for_task)
     })
-    .await
-    .map_err(|error| format!("The launch task failed: {error}"))?
+    .await;
+    match result {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(error)) => {
+            clear_active_routing();
+            Err(error)
+        }
+        Err(error) => {
+            clear_active_routing();
+            Err(format!("The launch task failed: {error}"))
+        }
+    }
+}
+
+fn routing_detail(routing: &crate::apps::SplitRouting) -> String {
+    let selected = routing.apps.len();
+    match routing.mode.as_str() {
+        crate::apps::ROUTING_ONLY if selected > 0 => format!(
+            "Only {selected} selected app{} use{} the tunnel. Local networks stay direct.",
+            if selected == 1 { "" } else { "s" },
+            if selected == 1 { "s" } else { "" },
+        ),
+        crate::apps::ROUTING_EXCEPT if selected > 0 => format!(
+            "{selected} selected app{} bypass{} the tunnel. Local networks stay direct.",
+            if selected == 1 { "" } else { "s" },
+            if selected == 1 { "es" } else { "" },
+        ),
+        _ => "Every app uses the tunnel. Local networks stay direct.".to_string(),
+    }
+}
+
+fn clear_active_routing() {
+    if let Ok(mut detail) = ACTIVE_ROUTING.lock() {
+        *detail = None;
+    }
 }
 
 /// Turn system routing off. The supervisor sees the stop file and takes the bridge down,
@@ -389,6 +525,7 @@ pub fn stop(app: &AppHandle) -> Result<TunStatus, String> {
     let dir = tun_dir(app)?;
     if running_pid(&dir).is_none() {
         let _ = fs::remove_file(stop_path(&dir));
+        clear_active_routing();
         return Ok(status(app));
     }
 
@@ -400,6 +537,7 @@ pub fn stop(app: &AppHandle) -> Result<TunStatus, String> {
     while Instant::now() < deadline {
         if running_pid(&dir).is_none() {
             let _ = fs::remove_file(pid_path(&dir));
+            clear_active_routing();
             return Ok(status(app));
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -1212,13 +1350,25 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn all_routing() -> crate::apps::SplitRouting {
+        crate::apps::SplitRouting::all()
+    }
+
+    fn routing(mode: &str, apps: &[&str]) -> crate::apps::SplitRouting {
+        crate::apps::SplitRouting {
+            mode: mode.to_string(),
+            apps: apps.iter().map(|app| app.to_string()).collect(),
+        }
+    }
+
     #[test]
     fn the_configuration_points_the_bridge_at_the_proxy() {
-        let document = config(socks(), Path::new("/opt/aether"));
+        let document = config(socks(), Path::new("/opt/aether"), &all_routing());
         assert_eq!(document["outbounds"][0]["type"], "socks");
         assert_eq!(document["outbounds"][0]["server"], "127.0.0.1");
         assert_eq!(document["outbounds"][0]["server_port"], 1819);
         assert_eq!(document["route"]["final"], "proxy");
+        assert_eq!(document["dns"]["final"], "remote");
         assert_eq!(document["inbounds"][0]["auto_route"], true);
         assert_eq!(document["inbounds"][0]["dns_mode"], "hijack");
     }
@@ -1226,7 +1376,7 @@ mod tests {
     /// The engine's own packets must not re-enter the tunnel, or every connection loops.
     #[test]
     fn the_engine_is_routed_directly() {
-        let document = config(socks(), Path::new("/opt/aether"));
+        let document = config(socks(), Path::new("/opt/aether"), &all_routing());
         let rules = document["route"]["rules"].as_array().unwrap();
         let direct = rules.iter().any(|rule| {
             rule["outbound"] == "direct"
@@ -1236,6 +1386,91 @@ mod tests {
                     .unwrap_or(false)
         });
         assert!(direct, "no rule sends the engine out directly: {rules:?}");
+    }
+
+    #[test]
+    fn only_routing_proxies_the_chosen_processes_and_leaves_the_rest_direct() {
+        let document = config(
+            socks(),
+            Path::new("/opt/aether"),
+            &routing("only", &["aether-test-browser"]),
+        );
+        assert_eq!(document["route"]["final"], "direct");
+        assert_eq!(document["dns"]["final"], "local");
+        let rules = document["route"]["rules"].as_array().unwrap();
+        let selected = rules.iter().any(|rule| {
+            rule["outbound"] == "proxy"
+                && rule["process_name"]
+                    .as_array()
+                    .map(|names| names.iter().any(|name| name == "aether-test-browser"))
+                    .unwrap_or(false)
+        });
+        assert!(
+            selected,
+            "selected app is not routed through the proxy: {rules:?}"
+        );
+        let dns_rules = document["dns"]["rules"].as_array().unwrap();
+        let dns_selected = dns_rules.iter().any(|rule| {
+            rule["server"] == "remote"
+                && rule["process_name"]
+                    .as_array()
+                    .map(|names| names.iter().any(|name| name == "aether-test-browser"))
+                    .unwrap_or(false)
+        });
+        assert!(
+            dns_selected,
+            "selected app DNS is not remote: {dns_rules:?}"
+        );
+    }
+
+    #[test]
+    fn except_routing_sends_the_chosen_processes_direct_and_proxies_the_rest() {
+        let document = config(
+            socks(),
+            Path::new("/opt/aether"),
+            &routing("except", &["aether-test-browser"]),
+        );
+        assert_eq!(document["route"]["final"], "proxy");
+        assert_eq!(document["dns"]["final"], "remote");
+        let rules = document["route"]["rules"].as_array().unwrap();
+        let bypass = rules.iter().any(|rule| {
+            rule["outbound"] == "direct"
+                && rule["process_name"]
+                    .as_array()
+                    .map(|names| names.iter().any(|name| name == "aether-test-browser"))
+                    .unwrap_or(false)
+        });
+        assert!(bypass, "selected app is not sent direct: {rules:?}");
+        let dns_rules = document["dns"]["rules"].as_array().unwrap();
+        let dns_local = dns_rules.iter().any(|rule| {
+            rule["server"] == "local"
+                && rule["process_name"]
+                    .as_array()
+                    .map(|names| names.iter().any(|name| name == "aether-test-browser"))
+                    .unwrap_or(false)
+        });
+        assert!(dns_local, "selected app DNS is not local: {dns_rules:?}");
+    }
+
+    #[test]
+    fn invalid_only_routing_is_refused_before_any_state_changes() {
+        let error = crate::apps::normalize_routing(&crate::VpnRouting {
+            mode: "only".into(),
+            packages: vec!["../bad".into()],
+        })
+        .unwrap_err();
+        assert!(error.contains("at least one app"));
+    }
+
+    #[test]
+    fn status_detail_matches_the_active_routing_mode() {
+        assert_eq!(
+            routing_detail(&all_routing()),
+            "Every app uses the tunnel. Local networks stay direct."
+        );
+        assert!(routing_detail(&routing("only", &["browser"])).contains("Only 1 selected app uses"));
+        assert!(routing_detail(&routing("except", &["browser", "mail"]))
+            .contains("2 selected apps bypass"));
     }
 
     #[test]
@@ -1394,7 +1629,12 @@ mod tests {
         let cfg = root.join("config.json");
         fs::write(
             &cfg,
-            serde_json::to_string_pretty(&config(socks(), Path::new("/opt/aether"))).unwrap(),
+            serde_json::to_string_pretty(&config(
+                socks(),
+                Path::new("/opt/aether"),
+                &all_routing(),
+            ))
+            .unwrap(),
         )
         .unwrap();
         check_config(&target, &cfg).expect("the bridge rejected the configuration");

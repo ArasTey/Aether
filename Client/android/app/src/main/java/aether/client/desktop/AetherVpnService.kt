@@ -36,6 +36,8 @@ class AetherVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     private var socksPort = 1819
     private var established = false
+    private var routingMode = AetherVpn.ROUTING_ALL
+    private var routingPackages: List<String> = emptyList()
 
     /** The descriptor is closed and the service is going away; nothing may start again. */
     @Volatile
@@ -102,6 +104,11 @@ class AetherVpnService : VpnService() {
             engineReady = false
             notificationId = CONNECTING_ID
             socksPort = intent?.getIntExtra(AetherVpn.EXTRA_SOCKS_PORT, socksPort) ?: socksPort
+            routingMode = intent?.getStringExtra(AetherVpn.EXTRA_ROUTING_MODE) ?: AetherVpn.ROUTING_ALL
+            routingPackages = intent
+                ?.getStringArrayExtra(AetherVpn.EXTRA_ROUTING_PACKAGES)
+                ?.toList()
+                ?: emptyList()
         }
         if (stopped) {
             stopSelf()
@@ -121,18 +128,17 @@ class AetherVpnService : VpnService() {
             .setSession("Aether")
             .setMtu(MTU)
             .addAddress(IPV4_ADDRESS, 32)
-            .addAddress(IPV6_ADDRESS, 128)
             .addRoute("0.0.0.0", 0)
+            // Keep IPv6 inside the tunnel so nothing leaks around it, but the engine's
+            // SOCKS bridge only dials IPv4. Advertising an IPv6 address or IPv6 resolver
+            // made Android send AAAA traffic (and Private DNS) to a family that then
+            // failed; IPv4-only inside the VPN lets apps fall back immediately.
             .addRoute("::", 0)
             .addDnsServer(DNS_V4)
-            .addDnsServer(DNS_V6)
             .setBlocking(true)
 
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (error: Exception) {
-            // Older OEM builds can reject this before the package is fully installed.
-            AetherVpnNative.tunFailed("Aether is not excluded from its own tunnel: ${error.message}")
+        if (!applyRouting(builder)) {
+            return false
         }
 
         val descriptor = try {
@@ -175,6 +181,62 @@ class AetherVpnService : VpnService() {
             promoteToConnected()
         }
         return true
+    }
+
+    /**
+     * Applies the per-app split-tunnel choice. "only" uses VpnService's allowlist and
+     * deliberately never calls addDisallowedApplication (Android rejects mixing the two);
+     * excluding Aether itself keeps the engine's own sockets out of the tunnel. The other
+     * modes start from all apps and disallow Aether plus any selected packages, which then
+     * leave directly and may use Aether's loopback SOCKS5 listener as their proxy instead.
+     */
+    private fun applyRouting(builder: Builder): Boolean {
+        if (routingMode == AetherVpn.ROUTING_ONLY) {
+            var added = 0
+            for (pkg in routingPackages) {
+                if (pkg == packageName || !isInstalled(pkg)) continue
+                try {
+                    builder.addAllowedApplication(pkg)
+                    added += 1
+                } catch (error: Exception) {
+                    // The app disappeared between the list and Start; leave it out rather
+                    // than losing the whole tunnel.
+                }
+            }
+            if (added == 0) {
+                AetherVpnNative.tunFailed(
+                    "None of the selected apps are installed anymore. Pick the apps again.",
+                )
+                return false
+            }
+            return true
+        }
+
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (error: Exception) {
+            // Older OEM builds can reject this before the package is fully installed.
+            AetherVpnNative.tunFailed("Aether is not excluded from its own tunnel: ${error.message}")
+            return false
+        }
+        if (routingMode == AetherVpn.ROUTING_EXCEPT) {
+            for (pkg in routingPackages) {
+                if (pkg == packageName || !isInstalled(pkg)) continue
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (error: Exception) {
+                    // A package removed since it was selected cannot be captured anyway.
+                }
+            }
+        }
+        return true
+    }
+
+    private fun isInstalled(pkg: String): Boolean = try {
+        packageManager.getApplicationInfo(pkg, 0)
+        true
+    } catch (error: Exception) {
+        false
     }
 
     /**
@@ -565,8 +627,6 @@ class AetherVpnService : VpnService() {
 
         private const val MTU = 1500
         private const val IPV4_ADDRESS = "10.111.0.2"
-        private const val IPV6_ADDRESS = "fd00:1111:2222::2"
         private const val DNS_V4 = "1.1.1.1"
-        private const val DNS_V6 = "2606:4700:4700::1111"
     }
 }

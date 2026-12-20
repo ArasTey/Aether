@@ -15,6 +15,17 @@ import androidx.core.content.ContextCompat
  */
 object AetherVpn {
     const val EXTRA_SOCKS_PORT = "aether.socksPort"
+    const val EXTRA_ROUTING_MODE = "aether.routingMode"
+    const val EXTRA_ROUTING_PACKAGES = "aether.routingPackages"
+
+    /** All apps except Aether use the VPN; selected apps only change the other modes. */
+    const val ROUTING_ALL = "all"
+
+    /** Only the selected packages use the VPN. */
+    const val ROUTING_ONLY = "only"
+
+    /** The selected packages skip the VPN and can use Aether's local SOCKS5 proxy instead. */
+    const val ROUTING_EXCEPT = "except"
 
     /** The system consent dialog is started for a result so a denial is noticed at once. */
     internal const val REQUEST_VPN = 0xae70
@@ -23,7 +34,7 @@ object AetherVpn {
     private var consentRequested = false
 
     @JvmStatic
-    fun start(context: Context, socksPort: Int): Boolean {
+    fun start(context: Context, socksPort: Int, routingMode: String, packages: String): Boolean {
         // The foreground notification is where Disconnect lives while the app is away, so
         // ask for notification permission before the VPN consent prompt. Waiting here
         // sequences the two system dialogs instead of stacking them.
@@ -61,8 +72,20 @@ object AetherVpn {
         }
 
         consentRequested = false
+        val mode = when (routingMode) {
+            ROUTING_ONLY, ROUTING_EXCEPT -> routingMode
+            else -> ROUTING_ALL
+        }
+        val selected = packages
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toTypedArray()
         val intent = Intent(context, AetherVpnService::class.java)
             .putExtra(EXTRA_SOCKS_PORT, socksPort)
+            .putExtra(EXTRA_ROUTING_MODE, mode)
+            .putExtra(EXTRA_ROUTING_PACKAGES, selected)
         return try {
             ContextCompat.startForegroundService(context, intent)
             true

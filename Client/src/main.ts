@@ -103,12 +103,49 @@ interface TunProgress {
   detail: string;
 }
 
+type RoutingMode = "all" | "only" | "except";
+
+interface RoutingChoice {
+  mode: RoutingMode;
+  packages: string[];
+}
+
+interface InstalledApp {
+  package: string;
+  label: string;
+}
+
+interface CheckResult {
+  id: string;
+  index: number;
+  total: number;
+  label: string;
+  protocol: string;
+  transport: string | null;
+  state: string;
+  detail: string;
+  elapsedMs: number;
+  command: string | null;
+  loc: string | null;
+  colo: string | null;
+  ip: string | null;
+}
+
+interface AutoCheckResult {
+  cancelled: boolean;
+  results: CheckResult[];
+  workingCommands: string[];
+  summary: string;
+  elapsedMs: number;
+}
+
 type Values = Record<string, string>;
 
 
 const SETTINGS_KEY = "aetherclient.settings.v1";
 const THEME_KEY = "aetherclient.theme";
 const BINARY_KEY = "aetherclient.binary";
+const ROUTING_KEY = "aetherclient.routing.v1";
 
 // The same interface ships on Android, where the engine is built in and the tunnel is a
 // system VPN. Desktop-only sections (the engine downloader, the extra TUN bridge) must not
@@ -151,6 +188,23 @@ let tunBusy = false;
 let tunTarget: boolean | null = null;
 let tunSettle: number | null = null;
 
+// Android's per-app split tunnel. The choice lives in localStorage and is sent with each
+// Start, so the Quick Settings tile and the button always apply the same routing rules.
+let routing: RoutingChoice = { mode: "all", packages: [] };
+let installedApps: InstalledApp[] = [];
+let appsLoading = false;
+let appsLoaded = false;
+let appsError = "";
+let routingPickerOpen = false;
+let appsFilter = "";
+
+// Each connection method runs in its own engine process; events repaint the rows while
+// the command resolves with the final command list.
+let autoRunning = false;
+let autoRows = new Map<string, CheckResult>();
+let autoWorking: string[] = [];
+let autoSummary = "";
+
 const SYSTEM_STOP_NOTE = "Turning system traffic off with the tunnel.";
 let previewTimer = 0;
 let toastTimer = 0;
@@ -192,11 +246,29 @@ function toast(message: string): void {
 // Android suppresses a heads-up notification while its own app is in front, so the tunnel
 // draws the popup itself when it first reaches "connected". It shows the same pair and
 // Disconnect as the notification, and hides itself after long enough to read and act.
+// On desktop the same card announces the live tunnel, but only claims apps when System
+// traffic is actually carrying them, and describes the per-app choice when one is set.
+function tunnelPopupDetail(): string {
+  if (!isAndroid && !tun.active) {
+    const bind = values.bind || "127.0.0.1:1819";
+    return `The local SOCKS5 proxy is live on ${bind}.`;
+  }
+  const selected = routing.packages.length;
+  if (routing.mode === "only" && selected > 0) {
+    return `${selected} selected app${selected === 1 ? "" : "s"} ${
+      selected === 1 ? "goes" : "go"
+    } through the tunnel. Other apps connect directly.`;
+  }
+  if (routing.mode === "except" && selected > 0) {
+    return `Selected apps bypass the tunnel and connect directly; every other app goes through it. They can use the local SOCKS5 proxy ${routingProxyAddress()}.`;
+  }
+  return "Every app on this device is going through the tunnel.";
+}
+
 function showTunnelPopup(): void {
   el<HTMLElement>("#tunnel-popup-status").textContent = "Connected";
   el<HTMLElement>("#tunnel-popup-lamp").dataset.state = "connected";
-  el<HTMLElement>("#tunnel-popup-detail").textContent =
-    "Every app on this device is going through the tunnel.";
+  el<HTMLElement>("#tunnel-popup-detail").textContent = tunnelPopupDetail();
   el<HTMLDivElement>("#tunnel-popup").hidden = false;
   window.clearTimeout(popupTimer);
   popupTimer = window.setTimeout(hideTunnelPopup, 12000);
@@ -281,6 +353,13 @@ function initTheme(): void {
 // mode instead.
 function applyPlatform(): void {
   document.body.classList.toggle("android", isAndroid);
+
+  const routingIntro = document.getElementById("routing-intro");
+  if (routingIntro) {
+    routingIntro.textContent = isAndroid
+      ? "Choose which apps use the Android VPN. Apps left out connect directly; apps that skip the VPN can instead use Aether's local SOCKS5 proxy."
+      : "Choose which apps use the tunnel once System traffic is on. Apps left out connect directly; apps that skip the tunnel can instead use Aether's local SOCKS5 proxy.";
+  }
   if (!isAndroid) return;
 
   const engineView = document.getElementById("view-engine");
@@ -305,6 +384,466 @@ function applyPlatform(): void {
   if (copy) copy.hidden = true;
 }
 
+function routingProxyAddress(): string {
+  const bind = values.bind || "127.0.0.1:1819";
+  const match = bind.match(/:(\d+)\]?$/);
+  const port = match ? match[1] : "1819";
+  return `127.0.0.1:${port}`;
+}
+
+/** Matches the backend: package names on Android, process names on desktop. */
+function validRoutingApp(name: string): boolean {
+  if (!name || name.length > 128) return false;
+  if (isAndroid) return /^[A-Za-z0-9._]+$/.test(name);
+  return !/[\\/\u0000-\u001f\u007f]/.test(name);
+}
+
+function loadRouting(): void {
+  try {
+    const raw = localStorage.getItem(ROUTING_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { mode?: unknown; packages?: unknown };
+    const mode: RoutingMode =
+      parsed.mode === "only" || parsed.mode === "except" ? parsed.mode : "all";
+    const packages = Array.isArray(parsed.packages)
+      ? parsed.packages
+          .filter(
+            (item): item is string =>
+              typeof item === "string" && validRoutingApp(item.trim()),
+          )
+          .map((item) => item.trim())
+      : [];
+    routing = { mode, packages: [...new Set(packages)] };
+  } catch {
+    routing = { mode: "all", packages: [] };
+  }
+}
+
+function persistRouting(): void {
+  localStorage.setItem(ROUTING_KEY, JSON.stringify(routing));
+}
+
+function routingSelectedCount(): number {
+  return routing.packages.length;
+}
+
+function routingSummaryLabel(): string {
+  const count = routingSelectedCount();
+  if (routing.mode === "only") {
+    return count ? `Only ${count} app${count === 1 ? "" : "s"}` : "No apps selected";
+  }
+  if (routing.mode === "except") {
+    return count ? `${count} app${count === 1 ? "" : "s"} bypass` : "All apps";
+  }
+  return "All apps";
+}
+
+/** Repaints the per-app summary, proxy address and tunnel readout without touching the list. */
+function updateRoutingSummary(): void {
+  const modeSelect = document.getElementById("routing-mode") as HTMLSelectElement | null;
+  if (modeSelect) modeSelect.value = routing.mode;
+
+  const count = routingSelectedCount();
+  const state = document.getElementById("routing-state");
+  if (state) state.textContent = routingSummaryLabel();
+  // Android has no local proxy readout, so the first item describes the per-app mode. On
+  // desktop it stays the SOCKS5 address and the per-app block carries the summary.
+  if (isAndroid) {
+    const proxy = document.getElementById("proxy");
+    if (proxy) proxy.textContent = routingSummaryLabel();
+  }
+
+  const appsRow = document.getElementById("routing-apps-row");
+  const picker = document.getElementById("routing-picker");
+  const proxyBlock = document.getElementById("routing-proxy");
+  const listActive = routing.mode !== "all";
+  if (appsRow) appsRow.hidden = !listActive;
+  if (picker) picker.hidden = !(listActive && routingPickerOpen);
+  if (proxyBlock) proxyBlock.hidden = routing.mode !== "except";
+
+  const countLabel = document.getElementById("routing-count");
+  if (countLabel) countLabel.textContent = `${count} selected`;
+  const clear = document.getElementById("routing-clear");
+  if (clear) clear.hidden = count === 0;
+  const pick = document.getElementById("routing-pick") as HTMLButtonElement | null;
+  if (pick) {
+    pick.setAttribute("aria-expanded", String(routingPickerOpen && listActive));
+    pick.textContent = routingPickerOpen && listActive ? "Done" : "Choose apps";
+  }
+  const help = document.getElementById("routing-help");
+  if (help) {
+    const carrier = isAndroid ? "VPN" : "tunnel";
+    const when = isAndroid ? "" : " when System traffic is on";
+    help.textContent =
+      routing.mode === "only"
+        ? `Only these apps use the ${carrier}${when}. Every other app connects directly.`
+        : routing.mode === "except"
+          ? `These apps skip the ${carrier}${when} and connect directly. Every other app uses it.`
+          : "Pick installed apps. The list stays on the device.";
+  }
+  const address = document.getElementById("routing-proxy-address");
+  if (address) address.textContent = routingProxyAddress();
+}
+
+function routingNote(message: string, tone: "info" | "error" = "info"): void {
+  const node = document.getElementById("routing-note");
+  if (!node) return;
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearRoutingNote(): void {
+  const node = document.getElementById("routing-note");
+  if (!node) return;
+  node.hidden = true;
+  node.textContent = "";
+}
+
+function renderRoutingPicker(): void {
+  const list = document.getElementById("app-list");
+  if (!list) return;
+  list.replaceChildren();
+
+  if (appsLoading) {
+    routingNote("Loading installed apps…");
+    return;
+  }
+  if (appsError) {
+    routingNote(appsError, "error");
+    return;
+  }
+  clearRoutingNote();
+  if (!appsLoaded) return;
+
+  const needle = appsFilter.trim().toLowerCase();
+  const shown = installedApps.filter(
+    (app) =>
+      !needle ||
+      app.label.toLowerCase().includes(needle) ||
+      app.package.toLowerCase().includes(needle),
+  );
+  if (!shown.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty-state";
+    empty.textContent = installedApps.length
+      ? "No installed app matches that search."
+      : isAndroid
+        ? "Android did not report any launchable apps."
+        : "No installed apps were found on this computer.";
+    list.append(empty);
+    return;
+  }
+
+  for (const app of shown) {
+    const row = document.createElement("label");
+    row.className = "app-row";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = app.package;
+    box.checked = routing.packages.includes(app.package);
+    box.addEventListener("change", () => {
+      const selected = new Set(routing.packages);
+      if (box.checked) selected.add(app.package);
+      else selected.delete(app.package);
+      routing.packages = [...selected];
+      persistRouting();
+      updateRoutingSummary();
+    });
+    const text = document.createElement("span");
+    text.className = "app-text";
+    const name = document.createElement("span");
+    name.className = "app-name";
+    name.textContent = app.label || app.package;
+    const id = document.createElement("span");
+    id.className = "app-package";
+    id.textContent = app.package;
+    text.append(name, id);
+    row.append(box, text);
+    list.append(row);
+  }
+}
+
+function paintRouting(): void {
+  updateRoutingSummary();
+  if (routingPickerOpen && routing.mode !== "all") renderRoutingPicker();
+}
+
+async function loadInstalledApps(): Promise<void> {
+  if (appsLoading || appsLoaded) return;
+  appsLoading = true;
+  appsError = "";
+  paintRouting();
+  try {
+    const apps = await invoke<InstalledApp[]>("installed_apps");
+    installedApps = Array.isArray(apps)
+      ? apps
+          .filter(
+            (app): app is InstalledApp =>
+              !!app && typeof app.package === "string" && typeof app.label === "string",
+          )
+          .map((app) => ({ package: app.package, label: app.label }))
+      : [];
+    appsLoaded = true;
+  } catch (error) {
+    appsError = String(error);
+  } finally {
+    appsLoading = false;
+    paintRouting();
+  }
+}
+
+function toggleRoutingPicker(): void {
+  if (routing.mode === "all") return;
+  routingPickerOpen = !routingPickerOpen;
+  updateRoutingSummary();
+  if (routingPickerOpen) {
+    paintRouting();
+    void loadInstalledApps();
+    const search = document.getElementById("routing-search") as HTMLInputElement | null;
+    search?.focus();
+  }
+}
+
+function clearRoutingSelection(): void {
+  routing.packages = [];
+  persistRouting();
+  updateRoutingSummary();
+  renderRoutingPicker();
+}
+
+async function copyRoutingProxy(): Promise<void> {
+  const address = routingProxyAddress();
+  if (await writeClipboard(address)) toast(`Copied ${address}`);
+  else toast("The clipboard refused. Select the address and copy it by hand.");
+}
+
+function autoCheckStateLabel(state: string): string {
+  switch (state) {
+    case "running":
+      return "Testing";
+    case "ok":
+      return "Works";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Stopped";
+    case "skipped":
+      return "Skipped";
+    default:
+      return "Waiting";
+  }
+}
+
+function autoNote(message: string, tone: "info" | "error" = "info"): void {
+  const node = document.getElementById("auto-check-note");
+  if (!node) return;
+  node.textContent = message;
+  node.dataset.tone = tone;
+  node.hidden = false;
+}
+
+function clearAutoNote(): void {
+  const node = document.getElementById("auto-check-note");
+  if (!node) return;
+  node.hidden = true;
+  node.textContent = "";
+}
+
+function paintAutoControls(): void {
+  const canCheckTunnel =
+    ["stopped", "error"].includes(phase) && !tun.active && !tunBusy;
+  const start = document.getElementById("auto-check-start") as HTMLButtonElement | null;
+  const stop = document.getElementById("auto-check-stop") as HTMLButtonElement | null;
+  const tunnelStart = document.getElementById("start") as HTMLButtonElement | null;
+  if (start) start.disabled = autoRunning || !canCheckTunnel;
+  if (stop) stop.disabled = !autoRunning;
+  if (tunnelStart) tunnelStart.disabled = autoRunning || !canCheckTunnel;
+}
+
+function renderAutoCheckRows(): void {
+  const list = document.getElementById("auto-check-list");
+  const progress = document.getElementById("auto-check-progress");
+  const bar = document.getElementById("auto-check-bar");
+  const progressText = document.getElementById("auto-check-progress-text");
+  const empty = document.getElementById("auto-check-empty");
+  const rows = [...autoRows.values()].sort((a, b) => a.index - b.index);
+  if (list) {
+    list.replaceChildren();
+    for (const row of rows) {
+      const item = document.createElement("li");
+      item.className = "check-row";
+      item.dataset.state = row.state;
+
+      const head = document.createElement("div");
+      head.className = "check-head";
+      const label = document.createElement("span");
+      label.className = "check-label";
+      label.textContent = row.label;
+      const badge = document.createElement("span");
+      badge.className = "check-badge";
+      badge.textContent = autoCheckStateLabel(row.state);
+      head.append(label, badge);
+
+      const detail = document.createElement("p");
+      detail.className = "check-detail";
+      detail.textContent = row.detail;
+
+      item.append(head, detail);
+
+      if (row.state === "ok") {
+        const meta = [row.ip, row.loc, row.colo].filter(Boolean).join(" · ");
+        if (meta) {
+          const facts = document.createElement("p");
+          facts.className = "check-meta";
+          facts.textContent = meta;
+          item.append(facts);
+        }
+        if (row.command) {
+          const command = document.createElement("code");
+          command.className = "check-command";
+          command.textContent = row.command;
+          item.append(command);
+        }
+      }
+      list.append(item);
+    }
+  }
+
+  const total = rows.length;
+  const finished = rows.filter((row) =>
+    ["ok", "failed", "cancelled", "skipped"].includes(row.state),
+  ).length;
+  if (progress) progress.hidden = !autoRunning;
+  if (bar) {
+    const width = total ? Math.round((finished / total) * 100) : 0;
+    bar.style.width = `${autoRunning && !total ? 0 : width}%`;
+  }
+  if (progressText) {
+    if (autoRunning) {
+      const running = rows.filter((row) => row.state === "running");
+      if (running.length > 1) {
+        progressText.textContent = `Testing ${running.length} methods at once (${running[0].label} and ${running.length - 1} more)…`;
+      } else if (running.length === 1) {
+        progressText.textContent = `Testing ${running[0].label} (${finished + 1} of ${total})…`;
+      } else {
+        progressText.textContent = total
+          ? `Checked ${finished} of ${total} methods…`
+          : "Starting the method check…";
+      }
+    } else if (autoSummary) {
+      progressText.textContent = autoSummary;
+    }
+  }
+  if (empty) empty.hidden = autoRunning || total > 0 || !!autoSummary;
+}
+
+function applyAutoCheckEvent(item: CheckResult): void {
+  if (!item || typeof item.id !== "string") return;
+  autoRows.set(item.id, item);
+  renderAutoCheckRows();
+}
+
+function showAutoResult(result: AutoCheckResult): void {
+  const wrap = document.getElementById("auto-result");
+  const summary = document.getElementById("auto-result-summary");
+  const commands = document.getElementById("auto-result-commands");
+  if (!wrap || !summary || !commands) return;
+
+  wrap.hidden = false;
+  const seconds = (result.elapsedMs / 1000).toFixed(1);
+  summary.textContent = `${result.summary} The check took ${seconds} s.`;
+  commands.replaceChildren();
+  if (!autoWorking.length) {
+    const none = document.createElement("p");
+    none.className = "empty-state";
+    none.textContent =
+      "No method carried a real request, so there is no working command to suggest.";
+    commands.append(none);
+    return;
+  }
+
+  for (const line of autoWorking) {
+    const item = document.createElement("div");
+    item.className = "command-item";
+    const code = document.createElement("code");
+    code.textContent = line;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "link";
+    copy.textContent = "Copy";
+    copy.addEventListener("click", () => void copyAutoCommand(line));
+    item.append(code, copy);
+    commands.append(item);
+  }
+}
+
+function applyAutoCheckResult(result: AutoCheckResult): void {
+  autoRunning = false;
+  autoSummary = result.summary ?? "";
+  autoWorking = Array.isArray(result.workingCommands) ? result.workingCommands : [];
+  for (const item of result.results ?? []) {
+    if (item && typeof item.id === "string") autoRows.set(item.id, item);
+  }
+  const tone = result.cancelled || autoWorking.length ? "info" : "error";
+  autoNote(autoSummary || "The network check finished.", tone);
+  showAutoResult(result);
+  renderAutoCheckRows();
+  paintAutoControls();
+}
+
+async function copyAutoCommand(line: string): Promise<void> {
+  if (await writeClipboard(line)) toast("Copied the working command.");
+  else toast("The clipboard refused. Select the command and copy it by hand.");
+}
+
+async function startAutoCheck(): Promise<void> {
+  if (autoRunning) return;
+  clearAutoNote();
+  if (!["stopped", "error"].includes(phase)) {
+    autoNote("Stop the tunnel before running the automatic network check.", "error");
+    return;
+  }
+  if (tun.active || tunBusy) {
+    autoNote("Turn System traffic off before running the automatic network check.", "error");
+    return;
+  }
+  autoRunning = true;
+  autoRows = new Map();
+  autoWorking = [];
+  autoSummary = "";
+  const resultWrap = document.getElementById("auto-result");
+  if (resultWrap) resultWrap.hidden = true;
+  renderAutoCheckRows();
+  paintAutoControls();
+
+  try {
+    const result = await invoke<AutoCheckResult>("auto_check_methods", {
+      settings: values,
+      binaryPath: binaryPath || null,
+    });
+    applyAutoCheckResult(result);
+  } catch (error) {
+    autoRunning = false;
+    autoSummary = "";
+    autoNote(String(error), "error");
+    renderAutoCheckRows();
+    paintAutoControls();
+  }
+}
+
+async function stopAutoCheck(): Promise<void> {
+  if (!autoRunning) return;
+  autoNote("Stopping the running checks…");
+  const stop = document.getElementById("auto-check-stop") as HTMLButtonElement | null;
+  if (stop) stop.disabled = true;
+  try {
+    await invoke("cancel_auto_check");
+  } catch (error) {
+    autoNote(String(error), "error");
+  }
+}
+
 
 function buildRail(): void {
   const list = el<HTMLOListElement>("#rail");
@@ -319,6 +858,13 @@ function buildRail(): void {
     // Android has no separate engine to fetch: the binary is part of the app.
     ...(isAndroid ? [] : [{ href: "#view-engine", label: "Engine" }]),
   ];
+
+  // Method testing sits right beside Connections on every platform.
+  const connect = entries.findIndex((entry) => entry.href === "#view-connect");
+  entries.splice(connect >= 0 ? connect + 1 : entries.length, 0, {
+    href: "#view-autocheck",
+    label: "Auto check",
+  });
 
   entries.forEach((entry, index) => {
     const item = document.createElement("li");
@@ -338,6 +884,7 @@ function buildRail(): void {
 function show(id: string): void {
   if (isAndroid && id === "view-engine") id = "view-run";
 
+  const previous = document.querySelector<HTMLElement>(".view:not([hidden])")?.id;
   const views = document.querySelectorAll<HTMLElement>(".view");
   let matched = false;
   views.forEach((view) => {
@@ -351,8 +898,28 @@ function show(id: string): void {
   }
 
   document.querySelectorAll<HTMLAnchorElement>(".rail-link").forEach((link) => {
-    link.setAttribute("aria-current", String(link.getAttribute("href") === `#${id}`));
+    const active = link.getAttribute("href") === `#${id}`;
+    link.setAttribute("aria-current", String(active));
+    // On a phone the tab bar scrolls sideways; bring the chosen tab into view so a
+    // deep link or a programmatic move never leaves the highlight off-screen.
+    if (active && isAndroid) {
+      const list = link.closest<HTMLElement>(".rail-list");
+      if (list) {
+        const item = link.getBoundingClientRect();
+        const rail = list.getBoundingClientRect();
+        if (item.left < rail.left || item.right > rail.right) {
+          list.scrollLeft += item.left - rail.left - (rail.width - item.width) / 2;
+        }
+      }
+    }
   });
+
+  // Every view shares the single scroll area, so start a newly opened tab at its top
+  // instead of inheriting the previous page's scroll offset.
+  if (previous !== id) {
+    const work = document.querySelector<HTMLElement>(".work");
+    if (work) work.scrollTop = 0;
+  }
 
   if (location.hash !== `#${id}`) {
     history.replaceState(null, "", `#${id}`);
@@ -588,9 +1155,11 @@ async function updatePreview(): Promise<void> {
 
 
 function refreshProxy(): void {
-  if (isAndroid) return;
-  const bind = values.bind || "127.0.0.1:1819";
-  el<HTMLElement>("#proxy").textContent = bind;
+  if (!isAndroid) {
+    const bind = values.bind || "127.0.0.1:1819";
+    el<HTMLElement>("#proxy").textContent = bind;
+  }
+  updateRoutingSummary();
 }
 
 
@@ -648,6 +1217,7 @@ function paintTun(): void {
         ? `bridge ${version}`
         : "bridge ready"
       : "bridge not installed";
+  paintAutoControls();
 }
 
 async function refreshTun(): Promise<void> {
@@ -670,11 +1240,26 @@ async function toggleTun(): Promise<void> {
   try {
     tun = await invoke<TunStatus>(
       wanted ? "start_system_route" : "stop_system_route",
-      wanted ? { settings: values, binaryPath: binaryPath || null } : {},
+      wanted
+        ? {
+            settings: values,
+            binaryPath: binaryPath || null,
+            routing: { mode: routing.mode, packages: routing.packages },
+          }
+        : {},
     );
+    const selected = routing.packages.length;
     toast(
       wanted
-        ? "Every app now uses the tunnel."
+        ? routing.mode === "only" && selected > 0
+          ? `Only the ${selected} selected app${selected === 1 ? "" : "s"} ${
+              selected === 1 ? "uses" : "use"
+            } the tunnel.`
+          : routing.mode === "except" && selected > 0
+            ? `The ${selected} selected app${selected === 1 ? "" : "s"} bypass${
+                selected === 1 ? "es" : ""
+              } the tunnel.`
+            : "Every app now uses the tunnel."
         : "System traffic is back on the normal route.",
     );
   } catch (error) {
@@ -688,11 +1273,30 @@ async function toggleTun(): Promise<void> {
 }
 
 
+function resetReadout(): void {
+  el<HTMLElement>("#down").textContent = "0 B";
+  el<HTMLElement>("#up").textContent = "0 B";
+  el<HTMLElement>("#down-rate").textContent = "0 B/s";
+  el<HTMLElement>("#up-rate").textContent = "0 B/s";
+  el<HTMLElement>("#uptime").textContent = "00:00:00";
+  el<HTMLElement>("#exit").textContent = "not measured";
+  el<HTMLElement>("#tunnel-popup-down").textContent = "0 B";
+  el<HTMLElement>("#tunnel-popup-up").textContent = "0 B";
+  el<HTMLElement>("#tunnel-popup-down-rate").textContent = "0 B/s";
+  el<HTMLElement>("#tunnel-popup-up-rate").textContent = "0 B/s";
+}
+
 function renderState(state: TunnelState): void {
   const wasConnected = phase === "connected";
   phase = state.phase;
   scanning = false;
   paintState(state.detail);
+
+  // The counters describe the live tunnel. Once it stops, keeping the last session's
+  // numbers on screen reads as if traffic were still moving, so put the readout back.
+  if (!["starting", "connected", "stopping"].includes(phase)) {
+    resetReadout();
+  }
 
   // The popup belongs to the moment the tunnel starts carrying traffic, not to every
   // later update. Leaving "connected" closes it, so a stop from anywhere cannot leave it
@@ -704,10 +1308,11 @@ function renderState(state: TunnelState): void {
   }
 
   const running = !["stopped", "error"].includes(phase);
-  el<HTMLButtonElement>("#start").disabled = running;
+  el<HTMLButtonElement>("#start").disabled = running || autoRunning;
   el<HTMLButtonElement>("#stop").disabled = !running;
   el<HTMLButtonElement>("#check").disabled = !["starting", "connected"].includes(phase);
   paintTun();
+  paintAutoControls();
 
   // The backend takes system routing down with the tunnel. The bridge needs a moment to
   // restore the routes, so read the state back until it reports off.
@@ -952,6 +1557,33 @@ function bindActions(): void {
   el<HTMLButtonElement>("#register-run").addEventListener("click", () => void register());
   el<HTMLInputElement>("#tun").addEventListener("change", () => void toggleTun());
 
+  el<HTMLSelectElement>("#routing-mode").addEventListener("change", () => {
+    const pick = el<HTMLSelectElement>("#routing-mode").value;
+    routing.mode = pick === "only" || pick === "except" ? pick : "all";
+    if (routing.mode === "all") routingPickerOpen = false;
+    persistRouting();
+    updateRoutingSummary();
+    if (routing.mode !== "all" && routingPickerOpen) {
+      renderRoutingPicker();
+      void loadInstalledApps();
+    }
+  });
+  el<HTMLButtonElement>("#routing-pick").addEventListener("click", toggleRoutingPicker);
+  el<HTMLButtonElement>("#routing-clear").addEventListener("click", clearRoutingSelection);
+  el<HTMLButtonElement>("#routing-copy-proxy").addEventListener("click", () => {
+    void copyRoutingProxy();
+  });
+  el<HTMLInputElement>("#routing-search").addEventListener("input", () => {
+    appsFilter = el<HTMLInputElement>("#routing-search").value;
+    renderRoutingPicker();
+  });
+  el<HTMLButtonElement>("#auto-check-start").addEventListener("click", () => {
+    void startAutoCheck();
+  });
+  el<HTMLButtonElement>("#auto-check-stop").addEventListener("click", () => {
+    void stopAutoCheck();
+  });
+
   const binary = el<HTMLInputElement>("#binary-path");
   binary.value = binaryPath;
   binary.addEventListener("input", () => {
@@ -964,10 +1596,24 @@ function bindActions(): void {
 
 async function start(): Promise<void> {
   clearNote();
+  if (routing.mode === "only" && routing.packages.length === 0) {
+    note("Choose at least one app when only selected apps should use the tunnel.", "error");
+    routingPickerOpen = true;
+    updateRoutingSummary();
+    paintRouting();
+    void loadInstalledApps();
+    (document.getElementById("routing-search") as HTMLInputElement | null)?.focus();
+    return;
+  }
   const button = el<HTMLButtonElement>("#start");
   button.disabled = true;
   try {
-    await invoke("start_tunnel", { settings: values, binaryPath: binaryPath || null });
+    const payload: Record<string, unknown> = {
+      settings: values,
+      binaryPath: binaryPath || null,
+      routing: { mode: routing.mode, packages: routing.packages },
+    };
+    await invoke("start_tunnel", payload);
   } catch (error) {
     note(String(error), "error");
     button.disabled = false;
@@ -1242,6 +1888,7 @@ async function bindEvents(): Promise<void> {
     // A wake-up only: the action is taken from Rust so the boot check and this event
     // cannot both act on the same tap.
     listen<{ action: string }>("quick-action", () => void consumeQuickAction()),
+    listen<CheckResult>("auto-check", (event) => applyAutoCheckEvent(event.payload)),
   ]);
 }
 
@@ -1259,6 +1906,7 @@ async function boot(): Promise<void> {
 
   const stored = localStorage.getItem(SETTINGS_KEY);
   applyDefaults(schema.fields, stored ? JSON.parse(stored) : {});
+  loadRouting();
 
   buildRail();
   buildViews();

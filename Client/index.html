@@ -101,6 +101,76 @@
             <p class="inline-note" id="tun-note" role="status" hidden></p>
           </section>
 
+          <section class="block" id="routing-block" aria-labelledby="h-routing">
+            <div class="block-head">
+              <h3 id="h-routing">Per-app routing</h3>
+              <code class="field-flag" id="routing-state">All apps</code>
+            </div>
+            <p class="block-help" id="routing-intro">
+              Choose which apps use the tunnel. Apps left out connect directly; apps that skip
+              the tunnel can instead use Aether's local SOCKS5 proxy.
+            </p>
+            <div class="field">
+              <div class="field-top">
+                <label class="field-label" for="routing-mode">Apps through the tunnel</label>
+              </div>
+              <div class="field-control">
+                <select id="routing-mode">
+                  <option value="all">All apps</option>
+                  <option value="only">Only selected apps</option>
+                  <option value="except">Selected apps skip the tunnel</option>
+                </select>
+              </div>
+              <p class="field-help">
+                All apps is the default. The other choices apply to the apps you pick below.
+              </p>
+            </div>
+            <div class="field" id="routing-apps-row">
+              <div class="field-top">
+                <label class="field-label" for="routing-pick">Selected apps</label>
+                <code class="field-flag" id="routing-count">0 selected</code>
+              </div>
+              <div class="field-control routing-apps-actions">
+                <button
+                  class="btn"
+                  id="routing-pick"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="routing-picker"
+                >
+                  Choose apps
+                </button>
+                <button class="link" id="routing-clear" type="button" hidden>Clear</button>
+              </div>
+              <p class="field-help" id="routing-help">
+                Pick installed apps. The list stays on the device.
+              </p>
+            </div>
+            <div class="routing-picker" id="routing-picker" hidden>
+              <label class="routing-search-label" for="routing-search">Search installed apps</label>
+              <input
+                id="routing-search"
+                type="search"
+                placeholder="App name or process"
+                spellcheck="false"
+                autocomplete="off"
+                autocapitalize="off"
+              />
+              <p class="inline-note" id="routing-note" role="status" hidden></p>
+              <div class="app-list" id="app-list" role="group" aria-label="Installed apps"></div>
+            </div>
+            <div class="routing-proxy" id="routing-proxy" hidden>
+              <p class="block-help">
+                Selected apps bypass the tunnel and connect directly. To carry one of them
+                through the tunnel while it skips it, set its SOCKS5 proxy to:
+              </p>
+              <p class="routing-address">
+                <code id="routing-proxy-address">127.0.0.1:1819</code>
+                <button class="link" id="routing-copy-proxy" type="button">Copy</button>
+              </p>
+            </div>
+          </section>
+
           <section class="console-block" aria-labelledby="h-log">
             <div class="console-head">
               <h3 id="h-log">Activity</h3>
@@ -141,6 +211,47 @@
               <p class="inline-note" id="command-note" role="status" hidden></p>
             </div>
           </details>
+        </section>
+
+        <section class="view" id="view-autocheck" aria-labelledby="h-autocheck" hidden>
+          <div class="view-head">
+            <h2 id="h-autocheck">Auto check internet</h2>
+            <p class="lede">
+              Tests every Aether connection method with a real HTTPS request through its own
+              local proxy, all at once on separate ports, and reports the command that carried it.
+            </p>
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="auto-check-start" type="button">
+              Check all methods
+            </button>
+            <button class="btn" id="auto-check-stop" type="button" disabled>Stop</button>
+          </div>
+
+          <p class="inline-note" id="auto-check-note" role="status" hidden></p>
+          <p class="block-help auto-check-hint">
+            Stop the tunnel first. Each method starts with your current settings in its own
+            process on its own local port, is tested against Cloudflare's trace endpoint, and
+            stops as soon as it answers. The VPN or System traffic stays off while the check runs.
+          </p>
+
+          <div class="auto-check-progress" id="auto-check-progress" hidden>
+            <div class="progress-track"><span id="auto-check-bar"></span></div>
+            <p class="progress-text" id="auto-check-progress-text">Waiting</p>
+          </div>
+
+          <ol class="check-list" id="auto-check-list"></ol>
+          <p class="empty-state" id="auto-check-empty">
+            Press Check all methods to test MASQUE (HTTP/3 and HTTP/2), WireGuard, gool,
+            gool classic and MASQUE in MASQUE together on separate local ports.
+          </p>
+
+          <section class="auto-result" id="auto-result" aria-labelledby="h-auto-result" hidden>
+            <h3 id="h-auto-result">Working command</h3>
+            <p class="block-help" id="auto-result-summary"></p>
+            <div class="command-list" id="auto-result-commands"></div>
+          </section>
         </section>
 
         <section class="view" id="view-engine" aria-labelledby="h-engine" hidden>
@@ -242,8 +353,8 @@
 
     <!-- The tunnel's popup. Android suppresses a heads-up notification while its own app is
          in front, so the interface draws the same card itself and leaves the system
-         notification for when the app is away. Both carry the live Down/Up pair and the
-         same Disconnect path. -->
+         notification for when the app is away. Desktop uses the same card for a live tunnel.
+         Both carry the live Down/Up pair and the same Disconnect path. -->
     <div
       class="popup"
       id="tunnel-popup"

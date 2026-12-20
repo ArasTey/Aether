@@ -1,9 +1,15 @@
 #![allow(clippy::needless_return)]
 
+mod apps;
+mod auto_check;
 mod binary;
+#[cfg(not(target_os = "android"))]
+mod clipboard;
 mod command;
 mod diagnostics;
 mod fields;
+#[cfg(not(target_os = "android"))]
+mod tray;
 mod tun;
 mod tunnel;
 
@@ -15,10 +21,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use fields::Settings;
+
+/// Serializes "is a tunnel starting?" against "is an auto check starting?" so the two
+/// exclusive operations cannot both pass their guard at the same moment.
+pub(crate) static START_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,15 +80,32 @@ struct Preview {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProxyTest {
-    ok: bool,
-    warp: Option<String>,
-    loc: Option<String>,
-    ip: Option<String>,
-    colo: Option<String>,
-    elapsed_ms: u128,
-    detail: String,
-    raw: String,
+pub(crate) struct ProxyTest {
+    pub(crate) ok: bool,
+    pub(crate) warp: Option<String>,
+    pub(crate) loc: Option<String>,
+    pub(crate) ip: Option<String>,
+    pub(crate) colo: Option<String>,
+    pub(crate) elapsed_ms: u128,
+    pub(crate) detail: String,
+    pub(crate) raw: String,
+}
+
+/// Android's per-app split-tunnel choice, passed with Start.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnRouting {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledApp {
+    pub package: String,
+    pub label: String,
 }
 
 #[tauri::command]
@@ -86,6 +113,7 @@ fn start_tunnel(
     app: AppHandle,
     settings: Settings,
     binary_path: Option<String>,
+    routing: Option<VpnRouting>,
 ) -> Result<(), String> {
     if tun::status(&app).active {
         return Err(
@@ -94,7 +122,19 @@ fn start_tunnel(
                 .into(),
         );
     }
-    tunnel::start(&app, &settings, binary_path.as_deref())
+    #[cfg(target_os = "android")]
+    {
+        let _ = binary_path;
+        android::start(&app, &settings, routing.unwrap_or_default())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // Refuse a malformed edited-storage value before the engine is spawned, even though
+        // the per-app choice is applied when system routing starts.
+        let choice = routing.unwrap_or_default();
+        apps::normalize_routing(&choice)?;
+        tunnel::start(&app, &settings, binary_path.as_deref(), Some(&choice))
+    }
 }
 
 #[tauri::command]
@@ -122,16 +162,19 @@ fn apply_command(line: String) -> Result<command::Applied, String> {
 /// Copies text to the system clipboard. The web clipboard is gesture-gated and is refused
 /// inside the Android shell, so the platform clipboard is the reliable path; the web APIs
 /// remain only as a fallback.
+#[cfg(target_os = "android")]
 #[tauri::command]
 fn copy_text(text: String) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        android::copy_to_clipboard(&text)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        copy_on_desktop(&text)
-    }
+    android::copy_to_clipboard(&text)
+}
+
+// Clipboard helpers can wait on another process, so keep that work off the interface thread.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn copy_text(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || clipboard::copy(&text))
+        .await
+        .map_err(|error| format!("The clipboard task failed: {error}"))?
 }
 
 /// A bundled build has no console of its own, so every console helper it spawns would open a
@@ -150,51 +193,8 @@ fn no_console(command: &mut Command) -> &mut Command {
     command
 }
 
-#[cfg(not(target_os = "android"))]
-fn copy_on_desktop(text: &str) -> Result<(), String> {
-    use std::io::Write;
-
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(target_os = "windows")]
-    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-
-    let mut last = String::from("no clipboard command is installed");
-    for (program, args) in candidates {
-        let spawned = Command::new(program)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                last = format!("{program}: {error}");
-                continue;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(error) = stdin.write_all(text.as_bytes()) {
-                last = format!("{program}: {error}");
-                continue;
-            }
-        }
-        match child.wait() {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(status) => last = format!("{program} exited with {status}"),
-            Err(error) => last = format!("{program}: {error}"),
-        }
-    }
-    Err(format!("The clipboard is not available: {last}"))
-}
-
 /// The Quick Settings tile's request, once. Android keeps it until the interface is ready;
-/// the desktop build has no tile, so there is never anything to take there.
+/// the desktop tray menu queues connect through the same path on every desktop platform.
 #[tauri::command]
 fn take_quick_action() -> Option<String> {
     #[cfg(target_os = "android")]
@@ -203,7 +203,7 @@ fn take_quick_action() -> Option<String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        None
+        crate::tray::take_quick_action()
     }
 }
 
@@ -212,13 +212,14 @@ async fn start_system_route(
     app: AppHandle,
     settings: Settings,
     binary_path: Option<String>,
+    routing: Option<VpnRouting>,
 ) -> Result<tun::TunStatus, String> {
     // Android routes through the VpnService, not a sing-box default route.
     if cfg!(target_os = "android") {
-        let _ = (app, settings, binary_path);
+        let _ = (app, settings, binary_path, routing);
         return Err("System traffic is already carried by the VPN on this platform.".into());
     }
-    tun::start(&app, &settings, binary_path.as_deref()).await
+    tun::start(&app, &settings, binary_path.as_deref(), routing.as_ref()).await
 }
 
 #[tauri::command]
@@ -369,6 +370,36 @@ async fn register_identities(
     Ok(output)
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn installed_apps() -> Result<Vec<InstalledApp>, String> {
+    android::installed_apps()
+}
+
+// Listing installed apps can start a helper (Start Menu or bundle lookup), so keep it
+// off the interface thread.
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn installed_apps() -> Result<Vec<InstalledApp>, String> {
+    tauri::async_runtime::spawn_blocking(apps::list_installed)
+        .await
+        .map_err(|error| format!("The installed app task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn auto_check_methods(
+    app: AppHandle,
+    settings: Settings,
+    binary_path: Option<String>,
+) -> Result<auto_check::AutoCheckResult, String> {
+    auto_check::run(app, settings, binary_path).await
+}
+
+#[tauri::command]
+fn cancel_auto_check() {
+    auto_check::cancel();
+}
+
 #[tauri::command]
 async fn test_proxy(socks: String) -> Result<ProxyTest, String> {
     let addr: SocketAddr = socks
@@ -376,7 +407,12 @@ async fn test_proxy(socks: String) -> Result<ProxyTest, String> {
         .parse()
         .map_err(|_| "The proxy address must look like 127.0.0.1:1819.".to_string())?;
     let addr = loopback_target(addr);
+    probe_proxy(addr).await
+}
 
+/// Sends a real HTTPS request through a SOCKS5 listener and reports whether WARP carried
+/// it. Shared by the Run screen's Check route and the Android method auto-check.
+pub(crate) async fn probe_proxy(addr: SocketAddr) -> Result<ProxyTest, String> {
     let proxy = reqwest::Proxy::all(format!("socks5h://{addr}"))
         .map_err(|error| format!("Could not use {addr} as a proxy: {error}"))?;
     let client = reqwest::Client::builder()
@@ -537,6 +573,11 @@ pub fn run() {
                 android::install_logger();
                 android::attach(app.handle().clone());
             }
+            // The tray mirrors Android's tile and notification on every desktop platform.
+            #[cfg(not(target_os = "android"))]
+            {
+                tray::install(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -559,6 +600,9 @@ pub fn run() {
             preview_command,
             register_identities,
             test_proxy,
+            installed_apps,
+            auto_check_methods,
+            cancel_auto_check,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Aether - Client window")
@@ -586,16 +630,34 @@ pub fn run() {
                 }
                 #[cfg(not(target_os = "android"))]
                 tauri::RunEvent::WindowEvent {
-                    event: tauri::WindowEvent::CloseRequested { .. },
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
                     ..
                 } => {
-                    tun::stop_quiet(app);
-                    tunnel::shutdown(app);
-                    app.exit(0);
+                    // A live tunnel hides to the tray, like Android's foreground service.
+                    if hide_to_tray_on_close(app) {
+                        api.prevent_close();
+                    } else {
+                        tun::stop_quiet(app);
+                        tunnel::shutdown(app);
+                        app.exit(0);
+                    }
                 }
                 _ => {}
             }
         });
+}
+
+/// Every desktop platform carries the tray icon. Closing a live window hides it there so
+/// the tunnel and system route keep running until Disconnect or Quit.
+#[cfg(not(target_os = "android"))]
+fn hide_to_tray_on_close(app: &AppHandle) -> bool {
+    tray::keep_running_on_close(app)
+}
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+fn hide_to_tray_on_close(_app: &AppHandle) -> bool {
+    false
 }
 
 /// Attaches the interface to an activity the system created while this process stayed alive

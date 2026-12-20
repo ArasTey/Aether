@@ -66,4 +66,13 @@ if [[ "${AETHER_SKIP_PSIPHON:-0}" != "1" ]]; then
   fi
 fi
 
+# Auto check runs one engine child per connection method so the candidates can start
+# together on different ports. Ship that helper beside the Psiphon executable.
+if [[ "${AETHER_SKIP_ENGINE:-0}" != "1" ]]; then
+  if ! bash "$here/build-engine.sh" "$target/app/src/main/jniLibs"; then
+    echo "prepare: could not build the Auto check engine helper" >&2
+    exit 1
+  fi
+fi
+
 echo "Applied the Aether Android overlay to $target"

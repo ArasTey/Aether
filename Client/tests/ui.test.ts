@@ -35,6 +35,20 @@ const tunState = { on: false };
 let nextQuickAction: string | null = null;
 // The platform clipboard is available on a real device; the demo host has none.
 let clipboardReady = false;
+// Android's PackageManager list returned for the per-app routing picker.
+let installedApps: { package: string; label: string }[] = [];
+// The automatic network check can be resolved by hand so progress events are observable.
+let autoCheckDeferred: {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+} | null = null;
+let autoCheckImmediate: unknown = {
+  cancelled: false,
+  results: [],
+  workingCommands: [],
+  summary: "No method tested.",
+  elapsedMs: 0,
+};
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: unknown) => {
@@ -125,6 +139,18 @@ vi.mock("@tauri-apps/api/core", () => ({
         nextQuickAction = null;
         return action;
       }
+      case "installed_apps":
+        return installedApps;
+      case "auto_check_methods":
+        if (autoCheckDeferred) {
+          return new Promise((resolve, reject) => {
+            autoCheckDeferred!.resolve = resolve;
+            autoCheckDeferred!.reject = reject;
+          });
+        }
+        return autoCheckImmediate;
+      case "cancel_auto_check":
+        return null;
       default:
         return undefined;
     }
@@ -161,6 +187,15 @@ describe("the interface", () => {
     tunState.on = false;
     nextQuickAction = null;
     clipboardReady = false;
+    installedApps = [];
+    autoCheckDeferred = null;
+    autoCheckImmediate = {
+      cancelled: false,
+      results: [],
+      workingCommands: [],
+      summary: "No method tested.",
+      elapsedMs: 0,
+    };
     localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.body.innerHTML = "";
@@ -344,9 +379,11 @@ describe("the interface", () => {
     const args = call.args as {
       settings: Record<string, string>;
       binaryPath: string | null;
+      routing: { mode: string; packages: string[] };
     };
     expect(args.settings.bind).toBe("127.0.0.1:1819");
     expect(args.binaryPath).toBeNull();
+    expect(args.routing).toEqual({ mode: "all", packages: [] });
     await vi.waitFor(() => {
       expect(box.checked).toBe(true);
       expect(document.getElementById("tun-word")!.textContent).toBe("On");
@@ -587,13 +624,45 @@ describe("the interface", () => {
     expect(document.getElementById("state-word")!.textContent).toBe("Connected");
   });
 
+  test("the connected popup says how traffic is actually carried", async () => {
+    await boot();
+    const connected = () =>
+      listeners.get("tunnel-state")!({
+        payload: {
+          phase: "connected",
+          detail: "The SOCKS5 proxy is live on 127.0.0.1:1819.",
+          since: 1,
+        },
+      });
+
+    connected();
+    expect(document.getElementById("tunnel-popup")!.hidden).toBe(false);
+    expect(document.getElementById("tunnel-popup-detail")!.textContent).toBe(
+      "The local SOCKS5 proxy is live on 127.0.0.1:1819.",
+    );
+
+    // Once System traffic turns on, the tunnel really does carry every app.
+    const box = document.getElementById("tun") as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(box.checked).toBe(true));
+    listeners.get("tunnel-state")!({
+      payload: { phase: "stopped", detail: "Stopped.", since: 2 },
+    });
+    connected();
+    expect(document.getElementById("tunnel-popup-detail")!.textContent).toBe(
+      "Every app on this device is going through the tunnel.",
+    );
+  });
+
   test("the Android build hides what only a desktop can do", async () => {
     pretendUserAgent(ANDROID_USER_AGENT);
     try {
       await boot();
       expect(document.body.classList.contains("android")).toBe(true);
-      // Tunnel plus the option groups; there is no separate engine to fetch on a phone.
-      expect(document.querySelectorAll(".rail-link").length).toBe(schema.groups.length + 1);
+      // Tunnel, the option groups and the Android-only method check; there is no separate
+      // engine to fetch on a phone.
+      expect(document.querySelectorAll(".rail-link").length).toBe(schema.groups.length + 2);
       expect(document.querySelector('.rail-link[href="#view-engine"]')).toBeNull();
       expect(document.getElementById("view-engine")!.hidden).toBe(true);
       const tun = document.getElementById("h-tun")!.closest("section") as HTMLElement;
@@ -601,6 +670,441 @@ describe("the interface", () => {
       // The proxy address has no meaning when the VPN carries every app.
       expect(document.getElementById("proxy")!.textContent).toBe("All apps");
       expect((document.getElementById("copy") as HTMLButtonElement).hidden).toBe(true);
+      // Auto check sits right after Connections, and the per-app block is available.
+      const links = [...document.querySelectorAll<HTMLAnchorElement>(".rail-link")].map(
+        (link) => link.getAttribute("href"),
+      );
+      expect(links.indexOf("#view-autocheck")).toBe(links.indexOf("#view-connect") + 1);
+      expect(document.getElementById("routing-block")!.hidden).toBe(false);
+      listeners.get("tunnel-state")!({
+        payload: { phase: "connected", detail: "The VPN is live.", since: 1 },
+      });
+      expect(document.getElementById("tunnel-popup-detail")!.textContent).toBe(
+        "Every app on this device is going through the tunnel.",
+      );
+    } finally {
+      pretendUserAgent(baseUserAgent);
+    }
+  });
+
+  test("desktop keeps per-app routing and auto check alongside the engine view", async () => {
+    history.replaceState(null, "", "#view-autocheck");
+    try {
+      await boot();
+      expect(document.getElementById("routing-block")!.hidden).toBe(false);
+      expect(document.getElementById("routing-intro")!.textContent).toContain("System traffic");
+      const links = [...document.querySelectorAll<HTMLAnchorElement>(".rail-link")].map(
+        (link) => link.getAttribute("href"),
+      );
+      expect(links).toContain("#view-engine");
+      expect(links).toContain("#view-autocheck");
+      expect(links.indexOf("#view-autocheck")).toBe(links.indexOf("#view-connect") + 1);
+      expect(document.getElementById("view-autocheck")!.hidden).toBe(false);
+    } finally {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  });
+
+  test("desktop routing accepts process names and reaches both the tunnel and system route", async () => {
+    localStorage.setItem(
+      "aetherclient.routing.v1",
+      JSON.stringify({
+        mode: "only",
+        packages: ["Google Chrome", "aether-client", "../bad", "bad/name"],
+      }),
+    );
+    installedApps = [
+      { package: "Google Chrome", label: "Google Chrome" },
+      { package: "firefox", label: "Firefox" },
+    ];
+    await boot();
+    const mode = document.getElementById("routing-mode") as HTMLSelectElement;
+    expect(mode.value).toBe("only");
+    expect(document.getElementById("routing-count")!.textContent).toBe("2 selected");
+    // The proxy readout stays the bound SOCKS5 address on desktop.
+    expect(document.getElementById("proxy")!.textContent).toBe("127.0.0.1:1819");
+
+    document.getElementById("routing-pick")!.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll("#app-list .app-row").length).toBe(2);
+    });
+    const boxes = [
+      ...document.querySelectorAll<HTMLInputElement>("#app-list input[type=checkbox]"),
+    ];
+    expect(boxes[0].checked).toBe(true);
+    expect(boxes[1].checked).toBe(false);
+    boxes[1].checked = true;
+    boxes[1].dispatchEvent(new Event("change"));
+    expect(document.getElementById("routing-count")!.textContent).toBe("3 selected");
+
+    document.getElementById("start")!.click();
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "start_tunnel")).toBe(true);
+    });
+    const startCall = invoked.find((entry) => entry.command === "start_tunnel")!;
+    expect((startCall.args as { routing: unknown }).routing).toEqual({
+      mode: "only",
+      packages: ["Google Chrome", "aether-client", "firefox"],
+    });
+
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    const box = document.getElementById("tun") as HTMLInputElement;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "start_system_route")).toBe(true);
+    });
+    const routeCall = invoked.find((entry) => entry.command === "start_system_route")!;
+    expect((routeCall.args as { routing: unknown }).routing).toEqual({
+      mode: "only",
+      packages: ["Google Chrome", "aether-client", "firefox"],
+    });
+  });
+
+  test("desktop auto check sends the custom engine path and refuses while system traffic is on", async () => {
+    localStorage.setItem("aetherclient.binary", "/custom/aether");
+    autoCheckDeferred = { resolve: () => {}, reject: () => {} };
+    await boot();
+    document.querySelector<HTMLAnchorElement>('.rail-link[href="#view-autocheck"]')!.click();
+    expect(document.getElementById("view-autocheck")!.hidden).toBe(false);
+
+    listeners.get("tunnel-state")!({
+      payload: { phase: "connected", detail: "The proxy is live.", since: 1 },
+    });
+    const tunBox = document.getElementById("tun") as HTMLInputElement;
+    tunBox.checked = true;
+    tunBox.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(tunState.on).toBe(true));
+
+    // While the route still points at the tunnel, the check stays disabled.
+    listeners.get("tunnel-state")!({
+      payload: { phase: "stopped", detail: "Stopped.", since: 2 },
+    });
+    const startButton = document.getElementById("auto-check-start") as HTMLButtonElement;
+    expect(startButton.disabled).toBe(true);
+
+    tunState.on = false;
+    await vi.waitFor(() => expect(startButton.disabled).toBe(false), { timeout: 4000 });
+    startButton.click();
+    await vi.waitFor(() => {
+      expect(invoked.some((call) => call.command === "auto_check_methods")).toBe(true);
+    });
+    const call = invoked.find((entry) => entry.command === "auto_check_methods")!;
+    expect((call.args as { binaryPath: string | null }).binaryPath).toBe("/custom/aether");
+  });
+
+  test("Android requires apps for selected-only routing and sends the choice with Start", async () => {
+    pretendUserAgent(ANDROID_USER_AGENT);
+    installedApps = [
+      { package: "com.example.browser", label: "Browser" },
+      { package: "org.example.chat", label: "Chat" },
+    ];
+    try {
+      await boot();
+      const mode = document.getElementById("routing-mode") as HTMLSelectElement;
+      const pick = document.getElementById("routing-pick") as HTMLButtonElement;
+      const picker = document.getElementById("routing-picker") as HTMLElement;
+      const appsRow = document.getElementById("routing-apps-row") as HTMLElement;
+      expect(mode.value).toBe("all");
+      expect(appsRow.hidden).toBe(true);
+      expect(picker.hidden).toBe(true);
+
+      mode.value = "only";
+      mode.dispatchEvent(new Event("change"));
+      expect(appsRow.hidden).toBe(false);
+      expect(picker.hidden).toBe(true);
+
+      // With no app picked, starting explains what is missing and opens the picker.
+      document.getElementById("start")!.click();
+      expect(invoked.some((call) => call.command === "start_tunnel")).toBe(false);
+      expect(document.getElementById("action-note")!.textContent).toContain("at least one app");
+      expect(picker.hidden).toBe(false);
+      expect((document.getElementById("routing-note") as HTMLElement).textContent).toContain(
+        "Loading",
+      );
+
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll("#app-list .app-row").length).toBe(2);
+      });
+      const checkboxes = [
+        ...document.querySelectorAll<HTMLInputElement>("#app-list input[type=checkbox]"),
+      ];
+      expect(checkboxes[0].value).toBe("com.example.browser");
+      checkboxes[0].checked = true;
+      checkboxes[0].dispatchEvent(new Event("change"));
+
+      expect(document.getElementById("routing-count")!.textContent).toBe("1 selected");
+      expect(document.getElementById("proxy")!.textContent).toBe("Only 1 app");
+      const stored = JSON.parse(localStorage.getItem("aetherclient.routing.v1") ?? "{}");
+      expect(stored).toEqual({ mode: "only", packages: ["com.example.browser"] });
+
+      document.getElementById("start")!.click();
+      await vi.waitFor(() => {
+        expect(invoked.some((call) => call.command === "start_tunnel")).toBe(true);
+      });
+      const call = invoked.find((entry) => entry.command === "start_tunnel")!;
+      expect((call.args as { routing: unknown }).routing).toEqual({
+        mode: "only",
+        packages: ["com.example.browser"],
+      });
+    } finally {
+      pretendUserAgent(baseUserAgent);
+    }
+  });
+
+  test("Android keeps that routing choice after a relaunch and exposes the bypass proxy", async () => {
+    pretendUserAgent(ANDROID_USER_AGENT);
+    localStorage.setItem(
+      "aetherclient.routing.v1",
+      JSON.stringify({ mode: "except", packages: ["org.example.chat"] }),
+    );
+    clipboardReady = true;
+    try {
+      await boot();
+      const mode = document.getElementById("routing-mode") as HTMLSelectElement;
+      expect(mode.value).toBe("except");
+      expect(document.getElementById("routing-count")!.textContent).toBe("1 selected");
+      expect(document.getElementById("proxy")!.textContent).toBe("1 app bypass");
+      const proxyBlock = document.getElementById("routing-proxy") as HTMLElement;
+      expect(proxyBlock.hidden).toBe(false);
+      expect(document.getElementById("routing-proxy-address")!.textContent).toBe(
+        "127.0.0.1:1819",
+      );
+
+      // The readout follows the SOCKS5 listen port chosen in Connection.
+      const bind = document.getElementById("f-bind") as HTMLInputElement;
+      bind.value = "127.0.0.1:1900";
+      bind.dispatchEvent(new Event("input"));
+      expect(document.getElementById("routing-proxy-address")!.textContent).toBe(
+        "127.0.0.1:1900",
+      );
+      document.getElementById("routing-copy-proxy")!.click();
+      await vi.waitFor(() => {
+        expect(
+          invoked.some(
+            (call) =>
+              call.command === "copy_text" &&
+              (call.args as { text?: string }).text === "127.0.0.1:1900",
+          ),
+        ).toBe(true);
+      });
+
+      document.getElementById("start")!.click();
+      await vi.waitFor(() => {
+        expect(invoked.some((call) => call.command === "start_tunnel")).toBe(true);
+      });
+      const call = invoked.find((entry) => entry.command === "start_tunnel")!;
+      expect((call.args as { routing: unknown }).routing).toEqual({
+        mode: "except",
+        packages: ["org.example.chat"],
+      });
+
+      listeners.get("tunnel-state")!({
+        payload: { phase: "connected", detail: "The VPN is live.", since: 1 },
+      });
+      expect(document.getElementById("tunnel-popup-detail")!.textContent).toContain(
+        "127.0.0.1:1900",
+      );
+    } finally {
+      pretendUserAgent(baseUserAgent);
+    }
+  });
+
+  test("Android auto check streams method results and reports the working command", async () => {
+    pretendUserAgent(ANDROID_USER_AGENT);
+    clipboardReady = true;
+    autoCheckDeferred = {
+      resolve: () => {},
+      reject: () => {},
+    };
+    try {
+      await boot();
+      document.querySelector<HTMLAnchorElement>('.rail-link[href="#view-autocheck"]')!.click();
+      expect(document.getElementById("view-autocheck")!.hidden).toBe(false);
+      const startButton = document.getElementById("auto-check-start") as HTMLButtonElement;
+      const stopButton = document.getElementById("auto-check-stop") as HTMLButtonElement;
+      expect(stopButton.disabled).toBe(true);
+      startButton.click();
+
+      await vi.waitFor(() => {
+        expect(invoked.some((call) => call.command === "auto_check_methods")).toBe(true);
+      });
+      expect(startButton.disabled).toBe(true);
+      expect(stopButton.disabled).toBe(false);
+      const call = invoked.find((entry) => entry.command === "auto_check_methods")!;
+      expect((call.args as { settings: Record<string, string> }).settings.protocol).toBe(
+        "masque",
+      );
+
+      listeners.get("auto-check")!({
+        payload: {
+          id: "masque-h3",
+          index: 0,
+          total: 2,
+          label: "MASQUE over HTTP/3 (QUIC)",
+          protocol: "masque",
+          transport: "h3",
+          state: "running",
+          detail: "Starting the engine and looking for a route…",
+          elapsedMs: 0,
+          command: "aether --masque --h3",
+          loc: null,
+          colo: null,
+          ip: null,
+        },
+      });
+      expect(document.querySelector(".check-row")?.getAttribute("data-state")).toBe("running");
+      expect(document.querySelector(".check-row .check-badge")!.textContent).toBe("Testing");
+      expect(document.getElementById("auto-check-progress-text")!.textContent).toContain(
+        "MASQUE over HTTP/3",
+      );
+
+      listeners.get("auto-check")!({
+        payload: {
+          id: "wg",
+          index: 1,
+          total: 2,
+          label: "WireGuard (WARP)",
+          protocol: "wg",
+          transport: null,
+          state: "running",
+          detail: "Starting the engine and looking for a route…",
+          elapsedMs: 0,
+          command: "aether --wg",
+          loc: null,
+          colo: null,
+          ip: null,
+        },
+      });
+      const runningRows = [...document.querySelectorAll(".check-row")];
+      expect(runningRows.map((row) => row.getAttribute("data-state"))).toEqual([
+        "running",
+        "running",
+      ]);
+      expect(document.getElementById("auto-check-progress-text")!.textContent).toContain(
+        "2 methods at once",
+      );
+      expect(document.getElementById("auto-check-progress-text")!.textContent).toContain(
+        "MASQUE over HTTP/3",
+      );
+
+      autoCheckDeferred!.resolve({
+        cancelled: false,
+        results: [
+          {
+            id: "masque-h3",
+            index: 0,
+            total: 2,
+            label: "MASQUE over HTTP/3 (QUIC)",
+            protocol: "masque",
+            transport: "h3",
+            state: "ok",
+            detail: "The tunnel carried a real request; WARP is on.",
+            elapsedMs: 1840,
+            command: "aether --masque --h3 --scan turbo",
+            loc: "US",
+            colo: "LAX",
+            ip: "203.0.113.7",
+          },
+          {
+            id: "wg",
+            index: 1,
+            total: 2,
+            label: "WireGuard (WARP)",
+            protocol: "wg",
+            transport: null,
+            state: "failed",
+            detail: "Could not reach Cloudflare through the proxy.",
+            elapsedMs: 2100,
+            command: "aether --wg --scan turbo",
+            loc: null,
+            colo: null,
+            ip: null,
+          },
+        ],
+        workingCommands: ["aether --masque --h3 --scan turbo"],
+        summary: "1 of 2 methods carried a real request. Use one of the working commands below.",
+        elapsedMs: 3940,
+      });
+
+      await vi.waitFor(() => {
+        expect(document.getElementById("auto-result")!.hidden).toBe(false);
+      });
+      expect(startButton.disabled).toBe(false);
+      expect(stopButton.disabled).toBe(true);
+      const rows = [...document.querySelectorAll<HTMLElement>(".check-row")];
+      expect(rows.map((row) => row.dataset.state)).toEqual(["ok", "failed"]);
+      expect(rows[0].querySelector(".check-command")!.textContent).toBe(
+        "aether --masque --h3 --scan turbo",
+      );
+      expect(rows[0].textContent).toContain("US");
+      expect(document.getElementById("auto-check-note")!.textContent).toContain("1 of 2");
+      expect(document.getElementById("auto-result-summary")!.textContent).toContain("3.9 s");
+      const command = document.querySelector<HTMLElement>("#auto-result-commands .command-item");
+      expect(command?.querySelector("code")!.textContent).toBe(
+        "aether --masque --h3 --scan turbo",
+      );
+
+      command!.querySelector<HTMLButtonElement>("button")!.click();
+      await vi.waitFor(() => {
+        expect(
+          invoked.some(
+            (call) =>
+              call.command === "copy_text" &&
+              (call.args as { text?: string }).text === "aether --masque --h3 --scan turbo",
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      pretendUserAgent(baseUserAgent);
+    }
+  });
+
+  test("Android auto check can be stopped and is unavailable while the tunnel runs", async () => {
+    pretendUserAgent(ANDROID_USER_AGENT);
+    autoCheckDeferred = {
+      resolve: () => {},
+      reject: () => {},
+    };
+    try {
+      await boot();
+      const startButton = document.getElementById("auto-check-start") as HTMLButtonElement;
+      const stopButton = document.getElementById("auto-check-stop") as HTMLButtonElement;
+
+      listeners.get("tunnel-state")!({
+        payload: { phase: "connected", detail: "The VPN is live.", since: 1 },
+      });
+      expect(startButton.disabled).toBe(true);
+
+      listeners.get("tunnel-state")!({
+        payload: { phase: "stopped", detail: "Stopped.", since: 2 },
+      });
+      startButton.click();
+      await vi.waitFor(() => {
+        expect(invoked.some((call) => call.command === "auto_check_methods")).toBe(true);
+      });
+      stopButton.click();
+      await vi.waitFor(() => {
+        expect(invoked.some((call) => call.command === "cancel_auto_check")).toBe(true);
+      });
+      expect(stopButton.disabled).toBe(true);
+
+      autoCheckDeferred!.resolve({
+        cancelled: true,
+        results: [],
+        workingCommands: [],
+        summary: "Check stopped after 0 of 6 methods; 0 worked.",
+        elapsedMs: 250,
+      });
+      await vi.waitFor(() => {
+        expect(startButton.disabled).toBe(false);
+      });
+      expect(document.getElementById("auto-check-note")!.textContent).toContain("Check stopped");
+      expect(document.getElementById("auto-result-commands")!.textContent).toContain(
+        "No method carried a real request",
+      );
     } finally {
       pretendUserAgent(baseUserAgent);
     }

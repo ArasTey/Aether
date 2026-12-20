@@ -42,7 +42,6 @@ const LISTENER_WAIT: Duration = Duration::from_secs(90);
 const CONSENT_WAIT: Duration = Duration::from_secs(180);
 const TUN_MTU: usize = 1500;
 const VPN_IPV4: &str = "10.111.0.2";
-const VPN_IPV6: &str = "fd00:1111:2222::2";
 /// Netd asks the advertised resolver on this port; see [`dns_over_tcp`].
 const DNS_PORT: u16 = 53;
 const DNS_WAIT: Duration = Duration::from_secs(10);
@@ -119,9 +118,30 @@ pub fn attach(app: AppHandle) {
     });
 }
 
-pub fn start(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("The tunnel is already running.".into());
+pub fn start(
+    app: &AppHandle,
+    settings: &Settings,
+    routing: crate::VpnRouting,
+) -> Result<(), String> {
+    let (routing_mode, routing_packages) = normalize_routing(&routing)?;
+    // Validate the listen address before touching RUNNING: a bad address must leave the
+    // app stopped, not claim a tunnel is already up.
+    let socks = fields::socks_addr(settings)?;
+    {
+        // Serialize the claim against a starting automatic check on every platform.
+        let _gate = crate::START_GATE
+            .lock()
+            .map_err(|_| "Internal state error.".to_string())?;
+        if crate::auto_check::is_active() {
+            return Err("A connection check is running. Stop it before starting the VPN.".into());
+        }
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return Err("The tunnel is already running.".into());
+        }
+        if crate::auto_check::is_active() {
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err("A connection check is running. Stop it before starting the VPN.".into());
+        }
     }
     RUN_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Err(error) = configure(app, settings) {
@@ -129,7 +149,6 @@ pub fn start(app: &AppHandle, settings: &Settings) -> Result<(), String> {
         return Err(error);
     }
 
-    let socks = fields::socks_addr(settings)?;
     let probe = crate::loopback_target(socks);
     if std::net::TcpListener::bind(probe).is_err() {
         RUNNING.store(false, Ordering::SeqCst);
@@ -184,7 +203,7 @@ pub fn start(app: &AppHandle, settings: &Settings) -> Result<(), String> {
             if !RUNNING.load(Ordering::SeqCst) {
                 return;
             }
-            match kotlin_start_vpn(socks.port()) {
+            match kotlin_start_vpn(socks.port(), &routing_mode, &routing_packages) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(error) => {
@@ -237,7 +256,41 @@ pub fn shutdown(app: &AppHandle) {
     stop_internal(app, "Aether is idle. Nothing is proxied.");
 }
 
-fn configure(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+/// Validates the per-app choice before any engine state is touched. Package names are
+/// intentionally filtered to the Android package alphabet; uninstalled packages are left
+/// for Kotlin to skip so a stale selection never blocks the VPN.
+fn normalize_routing(routing: &crate::VpnRouting) -> Result<(String, Vec<String>), String> {
+    let mode = match routing.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => "all",
+        "only" => "only",
+        "except" => "except",
+        other => {
+            return Err(format!(
+                "Unknown app routing mode '{other}'. Choose all, only or except."
+            ))
+        }
+    };
+    let mut packages: Vec<String> = Vec::new();
+    for raw in &routing.packages {
+        let package = raw.trim();
+        if package.is_empty()
+            || !package
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_')
+        {
+            continue;
+        }
+        if !packages.iter().any(|seen| seen == package) {
+            packages.push(package.to_string());
+        }
+    }
+    if mode == "only" && packages.is_empty() {
+        return Err("Choose at least one app when only selected apps should use the VPN.".into());
+    }
+    Ok((mode.to_string(), packages))
+}
+
+pub(crate) fn configure(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let data = binary::data_dir(app)?;
     let env = fields::env_vars(settings)?;
 
@@ -972,15 +1025,76 @@ fn vpn() -> Result<&'static GlobalRef, String> {
         .ok_or_else(|| "The VPN bridge is not ready yet. Start the app again.".to_string())
 }
 
-fn kotlin_start_vpn(port: u16) -> Result<bool, String> {
+fn kotlin_start_vpn(
+    port: u16,
+    routing_mode: &str,
+    routing_packages: &[String],
+) -> Result<bool, String> {
     let class = vpn()?;
     with_android(|env, context| {
-        let args = [JValue::Object(context), JValue::Int(port as jint)];
+        let mode = env
+            .new_string(routing_mode)
+            .map_err(|error| format!("Could not pass the app routing mode: {error}"))?;
+        let packages = env
+            .new_string(routing_packages.join("\n"))
+            .map_err(|error| format!("Could not pass the selected apps: {error}"))?;
+        let args = [
+            JValue::Object(context),
+            JValue::Int(port as jint),
+            JValue::Object(&mode),
+            JValue::Object(&packages),
+        ];
         let value = env
-            .call_static_method(class, "start", "(Landroid/content/Context;I)Z", &args)
+            .call_static_method(
+                class,
+                "start",
+                "(Landroid/content/Context;ILjava/lang/String;Ljava/lang/String;)Z",
+                &args,
+            )
             .map_err(|error| format!("Could not start the VPN service: {error}"))?;
         Ok(matches!(value, JValueOwned::Bool(started) if started != 0))
     })
+}
+
+/// Lists launchable apps through Android's PackageManager for the per-app picker.
+pub fn installed_apps() -> Result<Vec<crate::InstalledApp>, String> {
+    let raw = with_android(|env, context| {
+        let class = load_class(env, context, "aether.client.desktop.AetherApps")?;
+        let value = env
+            .call_static_method(
+                &class,
+                "installed",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &[JValue::Object(context)],
+            )
+            .map_err(|error| format!("Could not list installed apps: {error}"))?;
+        match value {
+            JValueOwned::Object(object) if !object.is_null() => {
+                let string = JString::from(object);
+                let text: String = env
+                    .get_string(&string)
+                    .map_err(|error| format!("Could not read the app list: {error}"))?
+                    .into();
+                Ok(text)
+            }
+            _ => Err("Android returned an empty app list.".to_string()),
+        }
+    })?;
+
+    #[derive(serde::Deserialize)]
+    struct Row {
+        package: String,
+        label: String,
+    }
+    let rows: Vec<Row> = serde_json::from_str(&raw)
+        .map_err(|error| format!("Could not parse the installed app list: {error}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| crate::InstalledApp {
+            package: row.package,
+            label: row.label,
+        })
+        .collect())
 }
 
 fn kotlin_stop_vpn() -> Result<(), String> {
@@ -995,6 +1109,10 @@ fn kotlin_stop_vpn() -> Result<(), String> {
         .map_err(|error| format!("Could not stop the VPN service: {error}"))?;
         Ok(())
     })
+}
+
+pub(crate) fn native_lib_dir() -> Option<String> {
+    kotlin_native_lib_dir()
 }
 
 fn kotlin_native_lib_dir() -> Option<String> {
@@ -1050,7 +1168,7 @@ pub extern "system" fn Java_aether_client_desktop_AetherVpnNative_startTun(
                 "tunnel-log",
                 json!({
                     "stream": "stdout",
-                    "line": format!("[vpn] the system VPN is up ({VPN_IPV4}, {VPN_IPV6})"),
+                    "line": format!("[vpn] the system VPN is up ({VPN_IPV4})"),
                     "ts": now_ms(),
                 }),
             );
