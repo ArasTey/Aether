@@ -111,11 +111,20 @@ jobs:
             **System traffic** on the Tunnel screen routes every app on the
             machine through the tunnel. The first use downloads a bridge and
             asks for administrator rights; it switches off with the tunnel.
-            The macOS helper now moves the bridge into its own session, so the
+            The macOS helper moves the bridge into its own session, so the
             administrator prompt returning no longer takes the bridge down with
             it. An unanswered prompt is cancelled after three minutes instead of
             leaving the switch waiting. Data goes through the GPL-3.0 `sing-box`
-            bridge and, on Windows, `wintun`.
+            bridge and, on Windows, `wintun`. **Per-app routing** sends only the
+            apps you choose through the tunnel, or lets the chosen apps bypass
+            it.
+
+            **Auto check** runs every connection method at once in separate
+            child processes on separate local ports, and reports the working
+            `aether ...` command. On macOS, Windows and Linux a tray icon shows
+            the tunnel state and live rates; closing the window while the tunnel
+            is live hides it to the tray instead of taking the tunnel down.
+            **Copy** uses the native clipboard without opening a console window.
 
             The Tunnel readout shows a live per-second rate beside the
             cumulative totals, and the engine's counter lines fold into one row
@@ -134,7 +143,9 @@ jobs:
             A Quick Settings tile starts the tunnel without opening the app,
             and a long press opens its controls. The tile is offered once on
             Android 13 and newer, and the first connect still asks for the
-            system VPN consent.
+            system VPN consent. Android also has the per-app picker, so the
+            tunnel can cover every app, only the apps you choose, or every app
+            except the ones you choose.
 
             The desktop builds are unsigned: on macOS, right-click the app and
             choose Open the first time; on Windows, SmartScreen warns about an
